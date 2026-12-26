@@ -136,6 +136,14 @@ Run tests using neotest commands:
 make test
 ```
 
+### end-to-end tests
+
+Runs real neotest against a real tryke. Set `TRYKE_COMMAND` and `TRYKE_PYTHON` if they are not `tryke` and `python3` on `PATH`.
+
+```sh
+make e2e
+```
+
 ### static analysis
 
 ```sh
