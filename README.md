@@ -69,7 +69,11 @@ require("neotest-tryke")({
 
 EXPERIMENTAL - IDE communicates with Tryke over an LSP-style client/server connection.
 
-In `mode = "server"` the plugin spawns `tryke server` once per nvim session and talks newline-delimited JSON-RPC over the child process's stdin/stdout. There is no TCP endpoint anymore — tryke removed the `--port` flag and its listener — so there's nothing to configure: the plugin owns the server's lifecycle end to end. The process is reused across runs (that's where the warm-worker speedup comes from) and shut down on nvim exit by closing its stdin, which the server treats as its EOF shutdown signal. Because the transport is the spawned process itself, attaching to an externally started server is no longer possible; the old `server.host` / `server.port` / `server.auto_start` / `server.auto_stop` options are gone and are ignored if passed.
+In `mode = "server"` the plugin spawns `tryke server` once per nvim session and talks newline-delimited JSON-RPC over the child process's stdin/stdout. There is no TCP endpoint anymore — tryke removed the `--port` flag and its listener — so there's nothing to configure: the plugin owns the server's lifecycle end to end. The process is reused across runs, which keeps discovery cached, and shut down on nvim exit by closing its stdin, which the server treats as its EOF shutdown signal. Because the transport is the spawned process itself, attaching to an externally started server is no longer possible.
+
+Stopping a run with `require("neotest").run.stop()` ends only that run on tryke versions that support it, and restarts the server on 0.0.30 and older.
+
+The old `server.host` / `server.port` / `server.auto_start` / `server.auto_stop` options are gone and are ignored if passed.
 
 ### logging
 
@@ -130,6 +134,14 @@ Run tests using neotest commands:
 
 ```sh
 make test
+```
+
+### end-to-end tests
+
+Runs real neotest against a real tryke. Set `TRYKE_COMMAND` and `TRYKE_PYTHON` if they are not `tryke` and `python3` on `PATH`.
+
+```sh
+make e2e
 ```
 
 ### static analysis

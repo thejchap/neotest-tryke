@@ -90,6 +90,11 @@ jobs:
           nvim --headless -c "TSInstallSync python" -c "qa!"
           test -f "$plug_dir/parser/python.so"
       - run: make test
+      - uses: astral-sh/setup-uv@v7
+      # The runner's main branch, so a change there that breaks this plugin
+      # shows up here before it is released.
+      - run: uv tool install git+https://github.com/thejchap/tryke
+      - run: TRYKE_PYTHON="$(uv tool dir)/tryke/bin/python" make e2e
 
   ci:
     if: always()

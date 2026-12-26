@@ -14,6 +14,8 @@ local request_id = 0
 local server_process = nil
 local stdin_pipe = nil
 local read_buffer = ""
+--- Whether the running server can cancel one run. Set on each spawn.
+local supports_cancel = false
 
 --- True when the session's server process is alive AND its stdin is
 --- still writable — i.e. we can send requests right now.
@@ -117,8 +119,12 @@ end
 ---@param config table  the resolved adapter config table
 ---@return string[] args
 ---@return string[]|nil env
-function M._build_spawn_options(config)
+function M._build_spawn_options(config, root)
   local args = { "server" }
+  if root then
+    table.insert(args, "--root")
+    table.insert(args, root)
+  end
   if config.python then
     table.insert(args, "--python")
     table.insert(args, config.python)
@@ -393,6 +399,8 @@ function M.send_did_change(paths)
   return DID_CHANGE.ACKED
 end
 
+local INITIALIZE_TIMEOUT_MS = 2000
+
 --- Bounded liveness probe for the server we spawned earlier this
 --- session, sent in-band over the existing stdio session (with stdio
 --- there is no side channel — the pipes are the only way in).
@@ -434,7 +442,7 @@ local function probe_alive(timeout_ms)
   return alive
 end
 
-function M.ensure_server(config)
+function M.ensure_server(config, root)
   log.info("server: ensure_server (stdio)")
 
   -- If a server from earlier this session is still up, reuse it after a
@@ -469,7 +477,7 @@ function M.ensure_server(config)
   local stderr = vim.uv.new_pipe()
 
   local cmd = config.tryke_command or "tryke"
-  local server_args, server_env = M._build_spawn_options(config)
+  local server_args, server_env = M._build_spawn_options(config, root)
 
   -- Per-spawn, captured only by this process's stderr callback and read
   -- only by this invocation's ready-poll. A module global would let a
@@ -618,6 +626,8 @@ function M.ensure_server(config)
       local ok, err = pcall(ready_future.wait)
       if ok then
         log.info("server: ready after", elapsed, "ms")
+        local init = M.request_with_timeout("initialize", nil, INITIALIZE_TIMEOUT_MS)
+        supports_cancel = vim.tbl_get(init or {}, "result", "capabilities", "cancel") == true
         return true
       end
       log.error("server: transport failed during startup —", tostring(err))
@@ -640,6 +650,7 @@ end
 --- on-exit callback to nil `server_process` — until the OS actually
 --- reaps the child we must not consider it gone.
 local STOP_EOF_WAIT_MS = 1000
+local CANCEL_TIMEOUT_MS = 2000
 local STOP_SIGTERM_WAIT_MS = 1000
 local STOP_SIGKILL_WAIT_MS = 500
 
@@ -676,6 +687,19 @@ local function wait_until(pred, timeout_ms)
   -- safely — fall through best-effort (the kill signal was still sent;
   -- reaping just happens after we return).
   return pred()
+end
+
+--- Stop one run. Servers through tryke 0.0.30 cannot cancel a run, so for
+--- those the whole server goes down and the next run respawns it.
+function M.cancel_run(run_id)
+  if supports_cancel then
+    local _, outcome = M.request_with_timeout("cancel", { run_id = run_id }, CANCEL_TIMEOUT_MS)
+    if outcome == RPC.OK then
+      return
+    end
+    log.warn("server: cancel outcome =", outcome, "— stopping the server instead")
+  end
+  M.stop_server()
 end
 
 function M.stop_server()

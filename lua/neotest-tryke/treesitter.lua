@@ -632,6 +632,9 @@ end
 local project_cache = {}
 
 function M.is_tryke_project(root)
+  if vim.uv.fs_stat(root .. "/tryke.toml") then
+    return true
+  end
   local pyproject = root .. "/pyproject.toml"
   local stat = vim.uv.fs_stat(pyproject)
   if not stat then
