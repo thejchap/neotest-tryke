@@ -98,6 +98,12 @@ describe("is_tryke_project", function()
     assert.is_false(ts.is_tryke_project(make_root(nil)))
   end)
 
+  it("returns true for a tryke.toml without a pyproject.toml", function()
+    local root = make_root(nil)
+    assert(io.open(root .. "/tryke.toml", "w")):close()
+    assert.is_true(ts.is_tryke_project(root))
+  end)
+
   it("returns true when pyproject.toml mentions tryke", function()
     assert.is_true(ts.is_tryke_project(make_root("[tool.tryke]\n")))
   end)

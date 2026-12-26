@@ -53,7 +53,7 @@ end
 local adapter = { name = "neotest-tryke" }
 
 function adapter.root(dir)
-  local root = lib.files.match_root_pattern("pyproject.toml")(dir)
+  local root = lib.files.match_root_pattern("tryke.toml", "pyproject.toml")(dir)
   if not root then
     return nil
   end
@@ -75,14 +75,17 @@ local excluded_dirs = {
   [".tox"] = true,
 }
 
---- Parse the `[tool.tryke] exclude = [...]` list out of pyproject.toml.
+--- Parse the `exclude = [...]` list out of tryke.toml, or out of
+--- `[tool.tryke]` in pyproject.toml when there is no tryke.toml.
 --- Mirrors `tryke_config::TrykeConfig::from_toml_str` in the Rust crate
 --- so discovery in the plugin respects whatever the project has already
 --- told the tryke CLI to skip (e.g. the 45K-line benchmark suites).
----@param pyproject_path string
+---@param root string
 ---@return string[]
-local function parse_tryke_excludes(pyproject_path)
-  local f = io.open(pyproject_path, "r")
+local function parse_tryke_excludes(root)
+  local f = io.open(root .. "/tryke.toml", "r")
+  local is_tryke_toml = f ~= nil
+  f = f or io.open(root .. "/pyproject.toml", "r")
   if not f then
     return {}
   end
@@ -90,7 +93,8 @@ local function parse_tryke_excludes(pyproject_path)
   f:close()
   -- Anchor on `[tool.tryke]` and stop at the next `[section]` header (or
   -- end-of-file). `.-` is lazy so we grab only this section's body.
-  local section = content:match("%[tool%.tryke%]%s*\n(.-)\n%[[%w_%.]+%]")
+  local section = is_tryke_toml and content
+    or content:match("%[tool%.tryke%]%s*\n(.-)\n%[[%w_%.]+%]")
     or content:match("%[tool%.tryke%]%s*\n(.-)$")
   if not section then
     return {}
@@ -119,7 +123,7 @@ local function get_project_excludes(root)
   if cached then
     return cached
   end
-  local list = parse_tryke_excludes(root .. "/pyproject.toml")
+  local list = parse_tryke_excludes(root)
   excludes_cache[root] = list
   return list
 end
@@ -416,180 +420,200 @@ local function build_server_spec(args)
       results_path = output_file,
     },
     strategy = function()
-      -- Spawning (or reusing) the stdio server IS the connection: the
-      -- transport is the child process's stdin/stdout, so there is no
-      -- separate connect step (tryke PR #148 removed the TCP listener).
-      server.ensure_server(cfg)
-
+      -- neotest can only stop a run once it holds this process table, so the
+      -- run itself happens in a task and `result` waits for it.
+      local sent = false
+      local stopped = false
+      local finished = false
       local output_lines = {}
-      local streamed_results = {}
+      local task = nio.run(function()
+        -- Spawning (or reusing) the stdio server IS the connection: the
+        -- transport is the child process's stdin/stdout, so there is no
+        -- separate connect step (tryke PR #148 removed the TCP listener).
+        server.ensure_server(cfg)
 
-      -- Server broadcasts every run's notifications on a shared channel;
-      -- drop anything tagged with a *different* run_id so a stale
-      -- notification (the stdio session outlives each run) or a watcher
-      -- rediscovery can't pollute our results.
-      -- Notifications without a run_id (pre-0.0.19 servers predate PR #54)
-      -- are accepted — this mirrors the tryke CLI's own client filter.
-      local function for_this_run(msg)
-        if not msg.params then
-          return false
-        end
-        local notif_run_id = msg.params.run_id
-        if notif_run_id == nil or notif_run_id == vim.NIL then
-          return true
-        end
-        return notif_run_id == run_id
-      end
+        local streamed_results = {}
 
-      server.on_notification("test_complete", function(msg)
-        if not for_this_run(msg) then
-          return
+        -- Server broadcasts every run's notifications on a shared channel;
+        -- drop anything tagged with a *different* run_id so a stale
+        -- notification (the stdio session outlives each run) or a watcher
+        -- rediscovery can't pollute our results.
+        -- Notifications without a run_id (pre-0.0.19 servers predate PR #54)
+        -- are accepted — this mirrors the tryke CLI's own client filter.
+        local function for_this_run(msg)
+          if not msg.params then
+            return false
+          end
+          local notif_run_id = msg.params.run_id
+          if notif_run_id == nil or notif_run_id == vim.NIL then
+            return true
+          end
+          return notif_run_id == run_id
         end
-        local line = vim.json.encode({ event = "test_complete", result = msg.params.result })
-        table.insert(output_lines, line)
-        if msg.params.result then
-          local tryke_result = msg.params.result
-          local test = tryke_result.test
-          if test.file_path then
-            local id = results_mod.build_id(root, test)
-            log.trace(
-              "server: test_complete id =",
-              id,
-              "status =",
-              tryke_result.outcome and tryke_result.outcome.status
+
+        server.on_notification("test_complete", function(msg)
+          if not for_this_run(msg) then
+            return
+          end
+          local line = vim.json.encode({ event = "test_complete", result = msg.params.result })
+          table.insert(output_lines, line)
+          if msg.params.result then
+            local tryke_result = msg.params.result
+            local test = tryke_result.test
+            if test.file_path then
+              local id = results_mod.build_id(root, test)
+              log.trace(
+                "server: test_complete id =",
+                id,
+                "status =",
+                tryke_result.outcome and tryke_result.outcome.status
+              )
+              -- Interim result only. The `output` file is materialised later
+              -- in `adapter.results`; doing it here would call the async
+              -- `nio.fn.tempname()` from this synchronous notification
+              -- callback, which is not a valid nio async context.
+              streamed_results[id] = results_mod.convert_result(tryke_result)
+            end
+          end
+        end)
+
+        server.on_notification("run_start", function(msg)
+          if not for_this_run(msg) then
+            return
+          end
+          local tests = msg.params.tests or {}
+          log.debug("server: run_start — server picked up", #tests, "test(s)")
+        end)
+
+        -- The server flushes the RPC response BEFORE its `test_complete`
+        -- and `run_complete` notifications, so `response_future.wait()` is
+        -- not enough to guarantee the per-test outcomes have been
+        -- received. Wait on `run_complete` separately — it's emitted last
+        -- — and only then write the output file.
+        local run_complete_event = nio.control.event()
+        server.on_notification("run_complete", function(msg)
+          if not for_this_run(msg) then
+            return
+          end
+          run_complete_event.set()
+        end)
+
+        -- In-band signal: tell the server which files we just touched
+        -- BEFORE sending the run, on the same stdio session. The server's
+        -- ConnectionHandler reads + handles requests serially per
+        -- session, so by the time `run` is read the `did_change`
+        -- handler has already flipped the worker pool's dirty flag — the
+        -- subsequent `execute_run` is guaranteed to restart workers
+        -- before dispatch, eliminating the race where a worker serves a
+        -- pre-save cached `sys.modules`. `send_did_change` is bounded
+        -- and never blocks the run — every non-ACKED outcome (older
+        -- server, timeout, malformed, error) falls through to the
+        -- existing FS-watcher behaviour. Surface the outcome so users
+        -- diagnosing flaky watch-mode results can tell which branch
+        -- they hit just from the neotest-tryke log.
+        if #file_paths > 0 then
+          log.debug("server: sending did_change for", #file_paths, "file(s)")
+          local outcome = server.send_did_change(file_paths)
+          if outcome ~= server.DID_CHANGE.ACKED then
+            log.warn(
+              "server: did_change outcome =",
+              outcome,
+              "— run may race recent file changes"
             )
-            -- Interim result only. The `output` file is materialised later
-            -- in `adapter.results`; doing it here would call the async
-            -- `nio.fn.tempname()` from this synchronous notification
-            -- callback, which is not a valid nio async context.
-            streamed_results[id] = results_mod.convert_result(tryke_result)
+          end
+          -- A timeout leaves the server processing `did_change` on its
+          -- in-order session read loop; ERROR can mean the process exited
+          -- while its response future was pending. In either case, sending
+          -- `run` on the current stdio session can block or fail immediately.
+          -- Restart first and let the run land on a fresh transport.
+          if should_restart_after_did_change(outcome) then
+            server.stop_server()
+            server.ensure_server(cfg)
+          end
+          -- Older server doesn't know `did_change`. Without it, the
+          -- server's `disc.tests()` cache is whatever its FS watcher last
+          -- picked up — which may not include tests the user just added.
+          -- The `run` we're about to send filters by `tests = [test_ids]`,
+          -- and the server drops any id not in `disc.tests()`, so a
+          -- stale-discovery server returns "0 tests run, every tree test
+          -- skipped." Fall back to the always-supported `discover` method
+          -- to force a full rediscover before sending `run`. Costlier than
+          -- did_change (O(project files) vs O(changed files)) but it's
+          -- per-run, not per-test, and dwarfed by the run itself.
+          if outcome == server.DID_CHANGE.UNSUPPORTED then
+            log.debug("server: falling back to discover for stale-server compat")
+            local discover_future = server.send_request("discover", { root = root })
+            discover_future.wait()
           end
         end
-      end)
 
-      server.on_notification("run_start", function(msg)
-        if not for_this_run(msg) then
-          return
+        local params = { run_id = run_id }
+        if #test_ids > 0 then
+          params.tests = test_ids
         end
-        local tests = msg.params.tests or {}
-        log.debug("server: run_start — server picked up", #tests, "test(s)")
-      end)
+        log.debug("server: sending run", run_id, "with", #test_ids, "test id(s)")
 
-      -- The server flushes the RPC response BEFORE its `test_complete`
-      -- and `run_complete` notifications, so `response_future.wait()` is
-      -- not enough to guarantee the per-test outcomes have been
-      -- received. Wait on `run_complete` separately — it's emitted last
-      -- — and only then write the output file.
-      local run_complete_event = nio.control.event()
-      server.on_notification("run_complete", function(msg)
-        if not for_this_run(msg) then
-          return
+        -- pcall both the send and the wait: `send_request` errors
+        -- synchronously if the server died between `ensure_server` and here
+        -- (the stdio transport has no reconnect), and the pending future is
+        -- failed if it dies mid-run. Treat either as a failed run instead of
+        -- letting the error abort the strategy.
+        local run_ok, response = pcall(function()
+          if stopped then
+            error("stopped before the run was sent", 0)
+          end
+          sent = true
+          local response_future = server.send_request("run", params)
+          return response_future.wait()
+        end)
+        if not run_ok then
+          log.error("server: run failed —", tostring(response))
+          response = nil
         end
-        run_complete_event.set()
-      end)
 
-      -- In-band signal: tell the server which files we just touched
-      -- BEFORE sending the run, on the same stdio session. The server's
-      -- ConnectionHandler reads + handles requests serially per
-      -- session, so by the time `run` is read the `did_change`
-      -- handler has already flipped the worker pool's dirty flag — the
-      -- subsequent `execute_run` is guaranteed to restart workers
-      -- before dispatch, eliminating the race where a worker serves a
-      -- pre-save cached `sys.modules`. `send_did_change` is bounded
-      -- and never blocks the run — every non-ACKED outcome (older
-      -- server, timeout, malformed, error) falls through to the
-      -- existing FS-watcher behaviour. Surface the outcome so users
-      -- diagnosing flaky watch-mode results can tell which branch
-      -- they hit just from the neotest-tryke log.
-      if #file_paths > 0 then
-        log.debug("server: sending did_change for", #file_paths, "file(s)")
-        local outcome = server.send_did_change(file_paths)
-        if outcome ~= server.DID_CHANGE.ACKED then
-          log.warn("server: did_change outcome =", outcome, "— run may race recent file changes")
+        -- Bounded wait so a server that crashes before emitting
+        -- `run_complete` can't hang the run forever; the response is
+        -- already in hand, so the worst case is a missing per-test
+        -- outcome that gets reported as "skipped: not run" downstream.
+        -- Skip it entirely when the transport already died — the
+        -- notification can never arrive.
+        if run_ok and not run_complete_event.is_set() then
+          nio.first({
+            function()
+              run_complete_event.wait()
+            end,
+            function()
+              nio.sleep(2000)
+            end,
+          })
         end
-        -- A timeout leaves the server processing `did_change` on its
-        -- in-order session read loop; ERROR can mean the process exited
-        -- while its response future was pending. In either case, sending
-        -- `run` on the current stdio session can block or fail immediately.
-        -- Restart first and let the run land on a fresh transport.
-        if should_restart_after_did_change(outcome) then
-          server.stop_server()
-          server.ensure_server(cfg)
+
+        local f = io.open(output_file, "w")
+        if f then
+          for _, line in ipairs(output_lines) do
+            f:write(line .. "\n")
+          end
+          f:close()
         end
-        -- Older server doesn't know `did_change`. Without it, the
-        -- server's `disc.tests()` cache is whatever its FS watcher last
-        -- picked up — which may not include tests the user just added.
-        -- The `run` we're about to send filters by `tests = [test_ids]`,
-        -- and the server drops any id not in `disc.tests()`, so a
-        -- stale-discovery server returns "0 tests run, every tree test
-        -- skipped." Fall back to the always-supported `discover` method
-        -- to force a full rediscover before sending `run`. Costlier than
-        -- did_change (O(project files) vs O(changed files)) but it's
-        -- per-run, not per-test, and dwarfed by the run itself.
-        if outcome == server.DID_CHANGE.UNSUPPORTED then
-          log.debug("server: falling back to discover for stale-server compat")
-          local discover_future = server.send_request("discover", { root = root })
-          discover_future.wait()
-        end
-      end
 
-      local params = { run_id = run_id }
-      if #test_ids > 0 then
-        params.tests = test_ids
-      end
-      log.debug("server: sending run", run_id, "with", #test_ids, "test id(s)")
-
-      -- pcall both the send and the wait: `send_request` errors
-      -- synchronously if the server died between `ensure_server` and here
-      -- (the stdio transport has no reconnect), and the pending future is
-      -- failed if it dies mid-run. Treat either as a failed run instead of
-      -- letting the error abort the strategy.
-      local run_ok, response = pcall(function()
-        local response_future = server.send_request("run", params)
-        return response_future.wait()
-      end)
-      if not run_ok then
-        log.error("server: run failed —", tostring(response))
-        response = nil
-      end
-
-      -- Bounded wait so a server that crashes before emitting
-      -- `run_complete` can't hang the run forever; the response is
-      -- already in hand, so the worst case is a missing per-test
-      -- outcome that gets reported as "skipped: not run" downstream.
-      -- Skip it entirely when the transport already died — the
-      -- notification can never arrive.
-      if run_ok and not run_complete_event.is_set() then
-        nio.first({
-          function()
-            run_complete_event.wait()
-          end,
-          function()
-            nio.sleep(2000)
-          end,
-        })
-      end
-
-      local f = io.open(output_file, "w")
-      if f then
-        for _, line in ipairs(output_lines) do
-          f:write(line .. "\n")
-        end
-        f:close()
-      end
-
-      local exit_code = 0
-      if response and response.result and response.result.summary then
-        local summary = response.result.summary
-        if summary.failed > 0 or summary.errors > 0 then
+        local exit_code = 0
+        if response and response.result and response.result.summary then
+          local summary = response.result.summary
+          if summary.failed > 0 or summary.errors > 0 then
+            exit_code = 1
+          end
+        elseif response and response.error then
+          log.error("server: run rpc error:", response.error.message)
+          exit_code = 1
+        elseif not run_ok then
           exit_code = 1
         end
-      elseif response and response.error then
-        log.error("server: run rpc error:", response.error.message)
-        exit_code = 1
-      elseif not run_ok then
-        exit_code = 1
-      end
+
+        return exit_code
+      end, function()
+        -- `task.wait` in `result` reports a failure to neotest.
+        finished = true
+      end)
 
       -- No per-run teardown: the stdio session is the server's lifetime,
       -- so "disconnecting" would kill the warm worker pool that server
@@ -601,17 +625,17 @@ local function build_server_spec(args)
           return output_file
         end,
         is_complete = function()
-          return true
+          return finished
         end,
         result = function()
-          return exit_code
+          return task.wait()
         end,
         attach = function() end,
         stop = function()
-          -- The only way to abort an in-flight run on a stdio session is
-          -- to kill the server — there's no side channel to send a
-          -- cancel on. `ensure_server` respawns it for the next run.
-          server.stop_server()
+          stopped = true
+          if sent then
+            server.cancel_run(run_id)
+          end
         end,
         output_stream = function()
           local done = false
