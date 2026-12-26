@@ -119,8 +119,12 @@ end
 ---@param config table  the resolved adapter config table
 ---@return string[] args
 ---@return string[]|nil env
-function M._build_spawn_options(config)
+function M._build_spawn_options(config, root)
   local args = { "server" }
+  if root then
+    table.insert(args, "--root")
+    table.insert(args, root)
+  end
   if config.python then
     table.insert(args, "--python")
     table.insert(args, config.python)
@@ -438,7 +442,7 @@ local function probe_alive(timeout_ms)
   return alive
 end
 
-function M.ensure_server(config)
+function M.ensure_server(config, root)
   log.info("server: ensure_server (stdio)")
 
   -- If a server from earlier this session is still up, reuse it after a
@@ -473,7 +477,7 @@ function M.ensure_server(config)
   local stderr = vim.uv.new_pipe()
 
   local cmd = config.tryke_command or "tryke"
-  local server_args, server_env = M._build_spawn_options(config)
+  local server_args, server_env = M._build_spawn_options(config, root)
 
   -- Per-spawn, captured only by this process's stderr callback and read
   -- only by this invocation's ready-poll. A module global would let a

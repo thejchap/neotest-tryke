@@ -53,13 +53,19 @@ local function wait_for(what, pred)
 end
 
 --- A project configured only by tryke.toml, opened in a fresh neotest.
-local function open_project(mode)
+--- `opts.dir` puts the tests in a subdirectory and opens Neovim there.
+local function open_project(mode, opts)
+  opts = opts or {}
   local root = vim.uv.fs_realpath(vim.fn.fnamemodify(vim.fn.tempname(), ":h"))
     .. "/"
     .. mode
     .. vim.uv.hrtime()
   vim.fn.mkdir(root, "p")
   write(root .. "/tryke.toml", "")
+  if opts.dir then
+    root = root .. "/" .. opts.dir
+    vim.fn.mkdir(root)
+  end
   write(root .. "/test_sample.py", SAMPLE)
   write(root .. "/test_slow.py", SLOW)
   vim.cmd.cd(root)
@@ -67,11 +73,16 @@ local function open_project(mode)
   local project = { root = root }
   require("neotest").setup({
     adapters = {
-      require("neotest-tryke")({ tryke_command = TRYKE, python = PYTHON, mode = mode }),
+      require("neotest-tryke")({
+        tryke_command = opts.command or TRYKE,
+        python = PYTHON,
+        mode = mode,
+      }),
     },
     quickfix = { enabled = false },
     consumers = {
       e2e = function(client)
+        project.client = client
         client.listeners.results = function(_, results, partial)
           if not partial then
             project.results = results
@@ -135,6 +146,19 @@ describe("a tryke.toml-only project", function()
       assert.equal("failed", project.status("test_sample.py::fails"))
     end)
   end
+
+  it("runs in server mode when Neovim is opened in a subdirectory", function()
+    local project = open_project("server", { dir = "tests" })
+    project.start("test_sample.py")()
+    assert.equal("passed", project.status("test_sample.py::passes"))
+  end)
+
+  it("leaves no run behind when the server cannot start", function()
+    local project = open_project("server", { command = "tryke-does-not-exist" })
+    project.start("test_sample.py")()
+    assert.equal("skipped", project.status("test_sample.py::passes"))
+    assert.same({}, project.client:running_positions())
+  end)
 
   it("stops a server-mode run without losing the server", function()
     local project = open_project("server")

@@ -430,7 +430,7 @@ local function build_server_spec(args)
         -- Spawning (or reusing) the stdio server IS the connection: the
         -- transport is the child process's stdin/stdout, so there is no
         -- separate connect step (tryke PR #148 removed the TCP listener).
-        server.ensure_server(cfg)
+        server.ensure_server(cfg, root)
 
         local streamed_results = {}
 
@@ -528,7 +528,7 @@ local function build_server_spec(args)
           -- Restart first and let the run land on a fresh transport.
           if should_restart_after_did_change(outcome) then
             server.stop_server()
-            server.ensure_server(cfg)
+            server.ensure_server(cfg, root)
           end
           -- Older server doesn't know `did_change`. Without it, the
           -- server's `disc.tests()` cache is whatever its FS watcher last
@@ -611,7 +611,6 @@ local function build_server_spec(args)
 
         return exit_code
       end, function()
-        -- `task.wait` in `result` reports a failure to neotest.
         finished = true
       end)
 
@@ -628,7 +627,16 @@ local function build_server_spec(args)
           return finished
         end,
         result = function()
-          return task.wait()
+          local ok, code = pcall(task.wait)
+          if ok then
+            return code
+          end
+          -- neotest only marks the run as finished when `result` returns, so
+          -- report the failure here instead of raising it.
+          log.error("server: run failed —", tostring(code))
+          lib.notify("neotest-tryke: " .. tostring(code), vim.log.levels.ERROR)
+          assert(io.open(output_file, "w")):close()
+          return 1
         end,
         attach = function() end,
         stop = function()
