@@ -403,6 +403,11 @@ local function should_restart_after_did_change(outcome)
   return outcome == server.DID_CHANGE.TIMEOUT or outcome == server.DID_CHANGE.ERROR
 end
 
+--- The project the server is running tests for, and its unfinished runs.
+--- There is one server, so a run in another project waits for these.
+local active_root = nil
+local active_runs = 0
+
 local function build_server_spec(args)
   local tree = args.tree
   local position = tree:data()
@@ -431,8 +436,20 @@ local function build_server_spec(args)
       local sent = false
       local stopped = false
       local finished = false
+      local active = false
       local output_lines = {}
       local task = nio.run(function()
+        while active_runs > 0 and active_root ~= root and not stopped do
+          nio.sleep(50)
+        end
+        if stopped then
+          assert(io.open(output_file, "w")):close()
+          return 1
+        end
+        active = true
+        active_root = root
+        active_runs = active_runs + 1
+
         -- Spawning (or reusing) the stdio server IS the connection: the
         -- transport is the child process's stdin/stdout, so there is no
         -- separate connect step (tryke PR #148 removed the TCP listener).
@@ -618,6 +635,9 @@ local function build_server_spec(args)
         return exit_code
       end, function()
         finished = true
+        if active then
+          active_runs = active_runs - 1
+        end
       end)
 
       -- No per-run teardown: the stdio session is the server's lifetime,

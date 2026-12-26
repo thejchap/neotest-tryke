@@ -54,6 +54,7 @@ end
 
 --- A project configured only by tryke.toml, opened in a fresh neotest.
 --- `opts.dir` puts the tests in a subdirectory and opens Neovim there.
+--- `opts.sample` replaces the content of test_sample.py.
 local function open_project(mode, opts)
   opts = opts or {}
   local root = vim.uv.fs_realpath(vim.fn.fnamemodify(vim.fn.tempname(), ":h"))
@@ -66,7 +67,7 @@ local function open_project(mode, opts)
     root = root .. "/" .. opts.dir
     vim.fn.mkdir(root)
   end
-  write(root .. "/test_sample.py", SAMPLE)
+  write(root .. "/test_sample.py", opts.sample or SAMPLE)
   write(root .. "/test_slow.py", SLOW)
   vim.cmd.cd(root)
 
@@ -80,6 +81,8 @@ local function open_project(mode, opts)
       }),
     },
     quickfix = { enabled = false },
+    -- Its state is shared between setups, so the second project would break it.
+    state = { enabled = false },
     consumers = {
       e2e = function(client)
         project.client = client
@@ -158,6 +161,75 @@ describe("a tryke.toml-only project", function()
     project.start("test_sample.py")()
     assert.equal("skipped", project.status("test_sample.py::passes"))
     assert.same({}, project.client:running_positions())
+  end)
+
+  it("runs each project's own tests after switching projects", function()
+    local first = open_project("server")
+    first.start("test_sample.py")()
+    assert.equal("passed", first.status("test_sample.py::passes"))
+
+    -- Same test IDs with the opposite outcomes.
+    local swapped = SAMPLE:gsub("passes", "tmp"):gsub("fails", "passes"):gsub("tmp", "fails")
+    local second = open_project("server", { sample = swapped })
+    second.start("test_sample.py")()
+    assert.equal("failed", second.status("test_sample.py::passes"))
+    assert.equal("passed", second.status("test_sample.py::fails"))
+  end)
+
+  it("lets a run finish before switching to another project", function()
+    local first = open_project("server")
+    write(first.root .. "/hold", "")
+    local wait_first = first.start("test_slow.py")
+    local worker = first.pids()
+
+    local second = open_project("server")
+    local wait_second = second.start("test_sample.py")
+    vim.wait(1500, function()
+      return second.results ~= nil
+    end)
+    assert.is_true(alive(worker), "the first project's test was interrupted")
+
+    os.remove(first.root .. "/hold")
+    wait_first()
+    wait_second()
+    assert.equal("passed", first.status("test_slow.py::slow"))
+    assert.equal("passed", second.status("test_sample.py::passes"))
+  end)
+
+  it("starts one server when two runs switch projects together", function()
+    local server = require("neotest-tryke.server")
+    local first, second = vim.fn.tempname(), vim.fn.tempname()
+    vim.fn.mkdir(first)
+    vim.fn.mkdir(second)
+    -- Records each server start before becoming tryke.
+    local starts, command = vim.fn.tempname(), vim.fn.tempname()
+    write(command, ('#!/bin/sh\necho started >>"%s"\nexec "%s" "$@"\n'):format(starts, TRYKE))
+    vim.uv.fs_chmod(command, tonumber("755", 8))
+    local cfg = { tryke_command = command, python = PYTHON }
+
+    local errors, done = {}, 0
+    local function ensure(root)
+      nio.run(function()
+        server.ensure_server(cfg, root)
+      end, function(ok, err)
+        done = done + 1
+        if not ok then
+          table.insert(errors, err)
+        end
+      end)
+    end
+    ensure(first)
+    wait_for("the first server", function()
+      return done == 1
+    end)
+    ensure(second)
+    ensure(second)
+    wait_for("both runs", function()
+      return done == 3
+    end)
+    assert.same({}, errors)
+    assert.is_true(server.is_running(second))
+    assert.equal(2, #vim.fn.readfile(starts), "expected one server per project")
   end)
 
   it("stops a server-mode run without losing the server", function()

@@ -445,15 +445,15 @@ end
 
 --- Refresh the snapshot through the persistent tryke server instead of a
 --- one-shot CLI spawn. Only when the adapter runs in server mode AND the
---- server is already up — discovery must never pay server cold-start;
---- the one-shot batch is cheaper than spawning workers. Returns false on
---- any failure so the caller falls through to the CLI path.
+--- server is already up for this project — discovery must never pay
+--- server cold-start; the one-shot batch is cheaper than spawning workers.
+--- Returns false on any failure so the caller falls through to the CLI path.
 local function server_refresh(cache, root, cfg, changed_path)
   if not cfg or cfg.mode ~= "server" then
     return false
   end
   local server = require("neotest-tryke.server")
-  if not server.is_running() then
+  if not server.is_running(root) then
     return false
   end
   if changed_path then
