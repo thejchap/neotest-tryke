@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# Prepares an Amp orb to run `make test` and `make check`.
+# Must stay idempotent and non-interactive: it reruns on stale snapshots.
+# In the tryke project, tryke's own .agents/setup calls this script.
+set -euo pipefail
+
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+
+# CI owns the pinned versions. Reading them here keeps orbs from drifting.
+ci_pin() {
+  local value
+  value="$(sed -nE "s/^ *$1([^ ]+)\$/\1/p" .github/workflows/ci.yml | head -n 1)"
+  if [[ -z "$value" ]]; then
+    echo "No '$1' pin found in .github/workflows/ci.yml" >&2
+    return 1
+  fi
+  echo "$value"
+}
+
+checkout() {
+  local url="$1" dir="$2" sha="$3"
+  if [[ ! -d "$dir/.git" ]]; then
+    git clone --quiet "$url" "$dir"
+  fi
+  if [[ "$(git -C "$dir" rev-parse HEAD)" != "$sha" ]]; then
+    git -C "$dir" cat-file -e "$sha^{commit}" 2>/dev/null || git -C "$dir" fetch --quiet origin
+    git -C "$dir" checkout --quiet "$sha"
+  fi
+}
+
+bin="$HOME/.local/bin"
+opt="$HOME/.local/opt"
+data="$HOME/.local/share/nvim"
+mkdir -p "$bin" "$opt" "$data/lazy" "$data/site/pack/test/start"
+export PATH="$bin:$PATH"
+
+echo "==> lua and busted"
+packages=(build-essential liblua5.1-0-dev lua5.1 luarocks)
+if ! dpkg -s "${packages[@]}" >/dev/null 2>&1; then
+  sudo apt-get update -qq
+  sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${packages[@]}"
+fi
+if ! luarocks --lua-version 5.1 show busted >/dev/null 2>&1; then
+  luarocks --lua-version 5.1 --local install busted
+fi
+
+echo "==> neovim"
+nvim_version="$(grep -A 12 'action-setup-vim' .github/workflows/ci.yml | sed -nE 's/^ *version: *(v[0-9.]+)$/\1/p' | head -n 1)"
+: "${nvim_version:?No Neovim version found in .github/workflows/ci.yml}"
+nvim_dir="$opt/nvim-$nvim_version"
+if [[ ! -x "$nvim_dir/bin/nvim" ]]; then
+  mkdir -p "$nvim_dir"
+  curl -fsSL "https://github.com/neovim/neovim/releases/download/$nvim_version/nvim-linux-x86_64.tar.gz" |
+    tar xz -C "$nvim_dir" --strip-components=1
+fi
+ln -sfn "$nvim_dir/bin/nvim" "$bin/nvim"
+
+echo "==> neovim plugins"
+neotest_sha="$(ci_pin "NEOTEST_SHA: ")"
+nio_sha="$(ci_pin "NIO_SHA: ")"
+plenary_sha="$(ci_pin "PLENARY_SHA: ")"
+treesitter_sha="$(ci_pin "TS_SHA: ")"
+treesitter_dir="$data/site/pack/test/start/nvim-treesitter"
+checkout https://github.com/nvim-neotest/neotest "$data/lazy/neotest" "$neotest_sha"
+checkout https://github.com/nvim-neotest/nvim-nio "$data/lazy/nvim-nio" "$nio_sha"
+checkout https://github.com/nvim-lua/plenary.nvim "$data/lazy/plenary.nvim" "$plenary_sha"
+checkout https://github.com/nvim-treesitter/nvim-treesitter "$treesitter_dir" "$treesitter_sha"
+if [[ ! -f "$treesitter_dir/parser/python.so" ]]; then
+  nvim --headless -c "TSInstallSync python" -c "qa!"
+  # Neovim exits 0 even when the parser fails to build.
+  test -f "$treesitter_dir/parser/python.so"
+fi
+
+echo "==> lua-language-server"
+lls_version="$(ci_pin "version=")"
+lls_dir="$opt/lua-language-server-$lls_version"
+if [[ ! -x "$lls_dir/bin/lua-language-server" ]]; then
+  mkdir -p "$lls_dir"
+  curl -fsSL "https://github.com/LuaLS/lua-language-server/releases/download/$lls_version/lua-language-server-$lls_version-linux-x64.tar.gz" |
+    tar xz -C "$lls_dir"
+fi
+ln -sfn "$lls_dir/bin/lua-language-server" "$bin/lua-language-server"
+
+echo "neotest-tryke setup complete"
