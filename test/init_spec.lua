@@ -559,4 +559,34 @@ describe("project configuration", function()
     write(root .. "/tryke.toml", '[other]\nexclude = ["tests"]\n')
     assert.is_true(adapter.filter_dir("tests", "tests", root))
   end)
+
+  it("ignores exclude in other tables", function()
+    for name, content in pairs({
+      ["tryke.toml"] = '[a]\nexclude = ["tests"]\n[b]\nx = 1\n',
+      ["pyproject.toml"] = '[tool.tryke]\nsrc = ["."]\n[tool.my-lint]\nexclude = ["tests"]\n',
+    }) do
+      local root = vim.fn.tempname()
+      write(root .. "/" .. name, content)
+      assert.is_true(adapter.filter_dir("tests", "tests", root), name)
+    end
+  end)
+
+  it("inherits the closest config above the project root", function()
+    local top = vim.fn.tempname()
+    local root = top .. "/libs/pkg"
+    write(top .. "/tryke.toml", 'exclude = ["far"]\n')
+    write(root .. "/pyproject.toml", '[project]\nname = "pkg"\n')
+    assert.equal(root, adapter.root(root .. "/tests"))
+
+    write(top .. "/libs/pyproject.toml", '[tool.tryke]\nexclude = ["near"]\n')
+    assert.is_false(adapter.filter_dir("near", "near", root))
+    assert.is_true(adapter.filter_dir("far", "far", root))
+  end)
+
+  it("does not inherit from a parent pyproject.toml without a tryke table", function()
+    local top = vim.fn.tempname()
+    write(top .. "/pyproject.toml", '[dependency-groups]\ndev = ["tryke"]\n')
+    write(top .. "/pkg/pyproject.toml", '[project]\nname = "pkg"\n')
+    assert.is_nil(adapter.root(top .. "/pkg"))
+  end)
 end)

@@ -626,33 +626,73 @@ function M.is_test_file(file_path)
   return found
 end
 
---- Cached per root and keyed on pyproject.toml's mtime: `adapter.root`
+--- Cut `body` at the first TOML table header, leaving only its own keys.
+local function own_keys(body)
+  return ("\n" .. body):match("^(.-)\n[ \t]*%[") or body
+end
+
+--- Cached per directory and keyed on pyproject.toml's mtime: `adapter.root`
 --- calls this for every buffer neotest inspects, and re-reading the file
 --- each time adds synchronous I/O to the discovery path.
-local project_cache = {}
+local pyproject_cache = {}
 
-function M.is_tryke_project(root)
-  if vim.uv.fs_stat(root .. "/tryke.toml") then
-    return true
-  end
-  local pyproject = root .. "/pyproject.toml"
-  local stat = vim.uv.fs_stat(pyproject)
+---@param dir string
+---@return { mtime: integer, mentions_tryke: boolean, config: string? }?
+local function read_pyproject(dir)
+  local path = dir .. "/pyproject.toml"
+  local stat = vim.uv.fs_stat(path)
   if not stat then
-    return false
+    return nil
   end
-  local cached = project_cache[root]
+  local cached = pyproject_cache[dir]
   if cached and cached.mtime == stat.mtime.sec then
-    return cached.result
+    return cached
   end
-  local f = io.open(pyproject, "r")
+  local f = io.open(path, "r")
   if not f then
-    return false
+    return nil
   end
   local content = f:read("*a")
   f:close()
-  local result = content:find("tryke") ~= nil
-  project_cache[root] = { mtime = stat.mtime.sec, result = result }
+  local table_body = ("\n" .. content):match("\n[ \t]*%[tool%.tryke%][^\n]*(.*)$")
+  local result = {
+    mtime = stat.mtime.sec,
+    mentions_tryke = content:find("tryke") ~= nil,
+    config = table_body and own_keys(table_body),
+  }
+  pyproject_cache[dir] = result
   return result
+end
+
+--- Return the options of the closest tryke config at or above `root`, as TOML
+--- without a table header. Mirrors `tryke_config::find_config_root` in the
+--- Rust crate: in each directory tryke.toml wins over `[tool.tryke]`.
+---@param root string
+---@return string?
+function M.find_config(root)
+  local dir = root
+  while true do
+    local f = io.open(dir .. "/tryke.toml", "r")
+    if f then
+      local content = f:read("*a")
+      f:close()
+      return own_keys(content)
+    end
+    local pyproject = read_pyproject(dir)
+    if pyproject and pyproject.config then
+      return pyproject.config
+    end
+    local parent = vim.fs.dirname(dir)
+    if parent == dir then
+      return nil
+    end
+    dir = parent
+  end
+end
+
+function M.is_tryke_project(root)
+  local pyproject = read_pyproject(root)
+  return (pyproject ~= nil and pyproject.mentions_tryke) or M.find_config(root) ~= nil
 end
 
 return M
