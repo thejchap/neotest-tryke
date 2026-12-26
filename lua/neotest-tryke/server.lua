@@ -16,11 +16,16 @@ local stdin_pipe = nil
 local read_buffer = ""
 --- Whether the running server can cancel one run. Set on each spawn.
 local supports_cancel = false
+--- Project root the running server was started for. Set on each spawn.
+local server_root = nil
 
 --- True when the session's server process is alive AND its stdin is
---- still writable — i.e. we can send requests right now.
-function M.is_running()
+--- still writable — i.e. we can send requests right now. With `root`, the
+--- server must also belong to that project.
+---@param root string|nil
+function M.is_running(root)
   return server_process ~= nil
+    and (root == nil or server_root == root)
     and not server_process:is_closing()
     and stdin_pipe ~= nil
     and not stdin_pipe:is_closing()
@@ -442,7 +447,7 @@ local function probe_alive(timeout_ms)
   return alive
 end
 
-function M.ensure_server(config, root)
+local function ensure_server(config, root)
   log.info("server: ensure_server (stdio)")
 
   -- If a server from earlier this session is still up, reuse it after a
@@ -450,11 +455,15 @@ function M.ensure_server(config, root)
   -- would hang `ensure_server` forever against a wedged-but-alive
   -- server, turning every subsequent test run into a lockup.
   if M.is_running() then
-    if probe_alive(1000) then
+    if server_root ~= root then
+      -- A tryke server only knows the project it was started in.
+      log.info("server: project changed from", server_root, "to", root, "— restarting")
+    elseif probe_alive(1000) then
       log.debug("server: reusing server spawned earlier this session")
       return true
+    else
+      log.warn("server: process present but not responding — restarting")
     end
-    log.warn("server: process present but not responding — restarting")
     M.stop_server()
   elseif server_process ~= nil then
     -- Process handle exists but the transport is gone (stdin closed) —
@@ -464,9 +473,7 @@ function M.ensure_server(config, root)
 
   -- Spawn a fresh server wired to our pipes. There is no port to
   -- collide on and no way to piggy-back on someone else's server — the
-  -- stdio session belongs exclusively to this nvim process, which also
-  -- kills the old "connected to a server for a different project"
-  -- failure mode by construction.
+  -- stdio session belongs exclusively to this nvim process.
   --
   -- "Spawn failed" can mean: binary not on PATH, missing exec
   -- permission, OOM, etc. We let `vim.uv.spawn` fail however it fails,
@@ -543,6 +550,7 @@ function M.ensure_server(config, root)
   end
 
   server_process = own_handle
+  server_root = root
   stdin_pipe = stdin
 
   log.debug("server: spawned pid", server_process:get_pid() or "<unknown>")
@@ -642,6 +650,22 @@ function M.ensure_server(config, root)
   error("tryke server failed to start within timeout")
 end
 
+local ensure_lock = nio.control.semaphore(1)
+
+--- Make sure a responsive server for `root` is running. Runs that start
+--- together take turns, so they share one server instead of replacing
+--- each other's.
+function M.ensure_server(config, root)
+  local ok, result
+  ensure_lock.with(function()
+    ok, result = pcall(ensure_server, config, root)
+  end)
+  if not ok then
+    error(result, 0)
+  end
+  return result
+end
+
 --- Stop escalation bounds. The stdio server's clean-shutdown signal is
 --- EOF on its stdin (LSP convention — tryke PR #148); a healthy server
 --- exits promptly once its worker pool and FS watcher stop. SIGTERM
@@ -703,8 +727,11 @@ function M.cancel_run(run_id)
 end
 
 function M.stop_server()
-  if server_process and not server_process:is_closing() then
-    local pid = server_process:get_pid()
+  -- Another run can start a new server during the waits below, so only
+  -- ever signal and clear the one that was running on entry.
+  local handle = server_process
+  if handle and not handle:is_closing() then
+    local pid = handle:get_pid()
 
     -- Graceful first: closing stdin delivers EOF, which the server
     -- treats as "client gone" and uses to shut down cleanly.
@@ -714,28 +741,32 @@ function M.stop_server()
     stdin_pipe = nil
 
     local function reaped()
-      return server_process == nil
+      return server_process ~= handle
     end
 
-    -- WAIT for the on-exit callback to nil `server_process` before each
+    -- WAIT for the on-exit callback to clear `server_process` before each
     -- escalation.
     local exited = wait_until(reaped, STOP_EOF_WAIT_MS)
 
-    if not exited and server_process then
+    if not exited then
       log.warn("server: EOF didn't stop pid", pid, "— escalating to SIGTERM")
       pcall(function()
-        server_process:kill("sigterm")
+        handle:kill("sigterm")
       end)
       exited = wait_until(reaped, STOP_SIGTERM_WAIT_MS)
     end
 
-    if not exited and server_process then
+    if not exited then
       log.warn("server: SIGTERM didn't reap pid", pid, "— escalating to SIGKILL")
       pcall(function()
-        server_process:kill("sigkill")
+        handle:kill("sigkill")
       end)
       wait_until(reaped, STOP_SIGKILL_WAIT_MS)
     end
+  end
+
+  if server_process ~= handle then
+    return
   end
 
   -- Belt + braces: if the waits timed out (e.g. nvim shutting down,
