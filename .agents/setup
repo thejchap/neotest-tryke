@@ -36,7 +36,9 @@ export PATH="$bin:$PATH"
 
 echo "==> lua and busted"
 packages=(build-essential liblua5.1-0-dev lua5.1 luarocks)
-if ! dpkg -s "${packages[@]}" >/dev/null 2>&1; then
+# `dpkg -s` also succeeds for removed packages that left config files behind.
+installed="$(dpkg-query -W -f='${db:Status-Abbrev}\n' "${packages[@]}" 2>/dev/null | grep -c '^ii' || true)"
+if ((installed < ${#packages[@]})); then
   sudo apt-get update -qq
   sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${packages[@]}"
 fi
@@ -64,6 +66,10 @@ treesitter_dir="$data/site/pack/test/start/nvim-treesitter"
 checkout https://github.com/nvim-neotest/neotest "$data/lazy/neotest" "$neotest_sha"
 checkout https://github.com/nvim-neotest/nvim-nio "$data/lazy/nvim-nio" "$nio_sha"
 checkout https://github.com/nvim-lua/plenary.nvim "$data/lazy/plenary.nvim" "$plenary_sha"
+if [[ -d "$treesitter_dir" && "$(git -C "$treesitter_dir" rev-parse HEAD)" != "$treesitter_sha" ]]; then
+  # The parser must match the queries in the new checkout, so rebuild it below.
+  rm -f "$treesitter_dir/parser/python.so"
+fi
 checkout https://github.com/nvim-treesitter/nvim-treesitter "$treesitter_dir" "$treesitter_sha"
 if [[ ! -f "$treesitter_dir/parser/python.so" ]]; then
   nvim --headless -c "TSInstallSync python" -c "qa!"
