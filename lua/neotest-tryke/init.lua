@@ -53,7 +53,10 @@ end
 local adapter = { name = "neotest-tryke" }
 
 function adapter.root(dir)
-  local root = lib.files.match_root_pattern("tryke.toml", "pyproject.toml")(dir)
+  -- Same order as tryke: the nearest pyproject.toml is the project root, and
+  -- a tryke.toml only marks the root when there is none.
+  local root = lib.files.match_root_pattern("pyproject.toml")(dir)
+    or lib.files.match_root_pattern("tryke.toml")(dir)
   if not root then
     return nil
   end
@@ -91,10 +94,13 @@ local function parse_tryke_excludes(root)
   end
   local content = f:read("*a")
   f:close()
+  if is_tryke_toml then
+    -- tryke.toml holds the same options at its top level.
+    content = "[tool.tryke]\n\n" .. content
+  end
   -- Anchor on `[tool.tryke]` and stop at the next `[section]` header (or
   -- end-of-file). `.-` is lazy so we grab only this section's body.
-  local section = is_tryke_toml and content
-    or content:match("%[tool%.tryke%]%s*\n(.-)\n%[[%w_%.]+%]")
+  local section = content:match("%[tool%.tryke%]%s*\n(.-)\n%[[%w_%.]+%]")
     or content:match("%[tool%.tryke%]%s*\n(.-)$")
   if not section then
     return {}
