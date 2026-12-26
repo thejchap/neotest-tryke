@@ -78,30 +78,13 @@ local excluded_dirs = {
   [".tox"] = true,
 }
 
---- Parse the `exclude = [...]` list out of tryke.toml, or out of
---- `[tool.tryke]` in pyproject.toml when there is no tryke.toml.
---- Mirrors `tryke_config::TrykeConfig::from_toml_str` in the Rust crate
---- so discovery in the plugin respects whatever the project has already
---- told the tryke CLI to skip (e.g. the 45K-line benchmark suites).
+--- Parse the `exclude = [...]` list out of the project's tryke config, so
+--- discovery in the plugin respects whatever the project has already told
+--- the tryke CLI to skip (e.g. the 45K-line benchmark suites).
 ---@param root string
 ---@return string[]
 local function parse_tryke_excludes(root)
-  local f = io.open(root .. "/tryke.toml", "r")
-  local is_tryke_toml = f ~= nil
-  f = f or io.open(root .. "/pyproject.toml", "r")
-  if not f then
-    return {}
-  end
-  local content = f:read("*a")
-  f:close()
-  if is_tryke_toml then
-    -- tryke.toml holds the same options at its top level.
-    content = "[tool.tryke]\n\n" .. content
-  end
-  -- Anchor on `[tool.tryke]` and stop at the next `[section]` header (or
-  -- end-of-file). `.-` is lazy so we grab only this section's body.
-  local section = content:match("%[tool%.tryke%]%s*\n(.-)\n%[[%w_%.]+%]")
-    or content:match("%[tool%.tryke%]%s*\n(.-)$")
+  local section = ts.find_config(root)
   if not section then
     return {}
   end
