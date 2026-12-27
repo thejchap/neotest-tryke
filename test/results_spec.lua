@@ -584,6 +584,47 @@ describe("parse_output", function()
 		assert.same({}, r)
 	end)
 
+	it("keeps the other results when a line is damaged", function()
+		local intact = vim.json.encode({
+			event = "test_complete",
+			result = {
+				test = { name = "test_ok", file_path = "tests/x.py", groups = vim.NIL },
+				outcome = { status = "failed", detail = { message = "boom", assertions = vim.NIL } },
+			},
+		})
+		local damaged = {
+			"42",
+			"null",
+			'{"event":"test_complete","result":null}',
+			'{"event":"test_complete","result":{"test":null,"outcome":{"status":"passed"}}}',
+			'{"event":"test_complete","result":{"test":{"name":null,"file_path":"tests/x.py"},"outcome":{"status":"passed"}}}',
+			'{"event":"test_complete","result":{"test":{"name":"a","file_path":null},"outcome":{"status":"passed"}}}',
+			'{"event":"test_complete","result":{"test":{"name":"b","file_path":"tests/x.py"}}}',
+			'{"event":"test_complete","result":{"test":{"name":"c","file_path":"tests/x.py"},"outcome":{"status":null}}}',
+		}
+		for _, line in ipairs(damaged) do
+			local r = results.parse_output(line .. "\n" .. intact, "/project")
+			assert.same({ "/project/tests/x.py::test_ok" }, vim.tbl_keys(r), line)
+			assert.equal("failed", r["/project/tests/x.py::test_ok"].status)
+		end
+	end)
+
+	it("shows a failure whose assertion lacks fields", function()
+		local lines = {}
+		for i, assertion in ipairs({ "{}", '{"expression":null,"line":null,"expected":null,"received":null}' }) do
+			table.insert(
+				lines,
+				('{"event":"test_complete","result":{"test":{"name":"t%d","file_path":"x.py"},"outcome":{"status":"failed","detail":{"assertions":[%s]}}}}'):format(
+					i,
+					assertion
+				)
+			)
+		end
+		local r = results.parse_output(table.concat(lines, "\n"), "/project")
+		assert.equal("failed", r["/project/x.py::t1"].status)
+		assert.equal("failed", r["/project/x.py::t2"].status)
+	end)
+
 	it("skips results with nil file_path", function()
 		local line = vim.json.encode({
 			event = "test_complete",

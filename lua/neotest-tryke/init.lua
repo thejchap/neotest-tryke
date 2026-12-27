@@ -5,6 +5,7 @@ local ts = require("neotest-tryke.treesitter")
 local results_mod = require("neotest-tryke.results")
 local assertion_signs = require("neotest-tryke.assertion_signs")
 local server = require("neotest-tryke.server")
+local json = require("neotest-tryke.json")
 local log = require("neotest-tryke.logger")
 
 local cfg = config.get()
@@ -274,22 +275,19 @@ local function build_direct_spec(args)
         local lines = stream_data()
         local streamed = {}
         for _, line in ipairs(lines) do
-          local ok, decoded = pcall(vim.json.decode, line)
-          if ok and decoded and decoded.event == "test_complete" and decoded.result then
-            local tryke_result = decoded.result
-            local test = tryke_result.test
-            if test.file_path then
-              local id = results_mod.build_id(root, test)
+          local decoded = json.decode_object(line)
+          if decoded and decoded.event == "test_complete" then
+            local id, converted = results_mod.read_result(decoded.result, root)
+            if id and converted then
               -- Interim streamed result — no `output` file here. Building it
               -- needs `nio.fn.tempname()`, which yields to the nio scheduler
               -- and is only legal inside neotest's async run context, not in
               -- this streaming callback. The output file is materialised once,
               -- in `adapter.results`, which neotest runs in that context.
-              local converted = results_mod.convert_result(tryke_result)
               log.trace("stream: test_complete", id, "status =", converted.status)
               streamed[id] = converted
             end
-          elseif ok and decoded and decoded.event == "discovery_warning" and decoded.warning then
+          elseif decoded and decoded.event == "discovery_warning" and decoded.warning then
             -- Tryke's discoverer flags shapes that silently degrade
             -- selective re-runs or watch-mode reloading (dynamic imports,
             -- `if __TRYKE_TESTING__:` blocks with elif/else clauses).
@@ -304,7 +302,7 @@ local function build_direct_spec(args)
               ":",
               w.message or ""
             )
-          elseif ok and decoded then
+          elseif decoded then
             log.trace("stream: event", decoded.event)
           end
         end
@@ -463,23 +461,14 @@ local function build_server_spec(args)
           end
           local line = vim.json.encode({ event = "test_complete", result = msg.params.result })
           table.insert(output_lines, line)
-          if msg.params.result then
-            local tryke_result = msg.params.result
-            local test = tryke_result.test
-            if test.file_path then
-              local id = results_mod.build_id(root, test)
-              log.trace(
-                "server: test_complete id =",
-                id,
-                "status =",
-                tryke_result.outcome and tryke_result.outcome.status
-              )
-              -- Interim result only. The `output` file is materialised later
-              -- in `adapter.results`; doing it here would call the async
-              -- `nio.fn.tempname()` from this synchronous notification
-              -- callback, which is not a valid nio async context.
-              streamed_results[id] = results_mod.convert_result(tryke_result)
-            end
+          local id, converted = results_mod.read_result(msg.params.result, root)
+          if id and converted then
+            log.trace("server: test_complete id =", id, "status =", converted.status)
+            -- Interim result only. The `output` file is materialised later
+            -- in `adapter.results`; doing it here would call the async
+            -- `nio.fn.tempname()` from this synchronous notification
+            -- callback, which is not a valid nio async context.
+            streamed_results[id] = converted
           end
         end)
 
