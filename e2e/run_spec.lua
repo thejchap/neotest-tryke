@@ -373,13 +373,28 @@ describe("the dap strategy", function()
     assert.equal("passed", all[slow].status)
   end)
 
-  it("stops the run when the debugger cannot attach", function()
-    local project = open_project("server", { command = debug_server("--dead-port") })
-    project.start("test_sample.py", "dap")()
-    assert.equal("skipped", project.status("test_sample.py::passes"))
-    assert.is_true(notified("could not attach the debugger"))
-    assert.same({}, project.client:running_positions())
-  end)
+  for flag, fault in pairs({
+    ["--dead-port"] = "nothing listens",
+    ["--adapter-silent"] = "the adapter never answers",
+    ["--adapter-rejects"] = "the adapter rejects the client",
+    ["--adapter-drops"] = "the connection drops while setting breakpoints",
+  }) do
+    it("stops the run when " .. fault, function()
+      local debugger = require("neotest-tryke.debugger")
+      local timeout = debugger._attach_timeout_ms
+      if flag == "--adapter-silent" then
+        debugger._attach_timeout_ms = 1000
+      end
+      local project = open_project("server", { command = debug_server(flag) })
+      project.set_breakpoint("test_sample.py", 6)
+      project.start("test_sample.py", "dap")()
+      debugger._attach_timeout_ms = timeout
+      assert.equal("skipped", project.status("test_sample.py::passes"))
+      assert.is_true(notified("could not attach the debugger"))
+      assert.same({}, project.client:running_positions())
+      wait_for_no_session()
+    end)
+  end
 
   it("says so when tryke cannot debug, and runs nothing", function()
     local project = open_project("server", { command = debug_server("--no-debug") })

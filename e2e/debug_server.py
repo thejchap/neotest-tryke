@@ -6,11 +6,12 @@ answered by a `debug_ready` notification once a worker waits for a debugger.
 The worker runs the tests under the real debugpy. Replace this file with the
 real server once it supports `debug`.
 
-Usage: debug_server.py [--no-debug | --dead-port] server [tryke options]
+Usage: debug_server.py [--no-debug | --dead-port | --adapter-<fault>] server [tryke options]
 """
 
 import json
 import os
+import socket
 import subprocess
 import sys
 import threading
@@ -24,6 +25,50 @@ def send(message: dict) -> None:
 
 def notify(method: str, **params) -> None:
     send({"method": method, "params": params})
+
+
+def faulty_adapter(fault: str) -> int:
+    """Listen as a debug adapter that never lets the debugger attach.
+
+    It stays silent, rejects `initialize`, or drops the connection while the
+    client sets its breakpoints.
+    """
+    listener = socket.create_server(("127.0.0.1", 0))
+
+    def serve() -> None:
+        connection, _ = listener.accept()
+        stream = connection.makefile("rwb")
+
+        def read() -> dict:
+            length = int(stream.readline().split(b":")[1])
+            stream.readline()
+            return json.loads(stream.read(length))
+
+        def write(message: dict) -> None:
+            body = json.dumps(message).encode()
+            stream.write(b"Content-Length: %d\r\n\r\n%s" % (len(body), body))
+            stream.flush()
+
+        request = read()
+        if fault != "silent":
+            write({
+                "type": "response",
+                "request_seq": request["seq"],
+                "command": "initialize",
+                "success": fault == "drops",
+                "message": "rejected",
+                "body": {"supportsConfigurationDoneRequest": True},
+            })
+        if fault == "drops":
+            read()
+            write({"type": "event", "event": "initialized"})
+            read()
+            connection.shutdown(socket.SHUT_RDWR)
+        else:
+            stream.read()
+
+    threading.Thread(target=serve, daemon=True).start()
+    return listener.getsockname()[1]
 
 
 def worker(debug: bool, tests: list[str]) -> None:
@@ -71,6 +116,8 @@ class Server:
                 if "port" in message:
                     if self.mode == "--dead-port":
                         message["port"] = 1
+                    elif self.mode.startswith("--adapter-"):
+                        message["port"] = faulty_adapter(self.mode.removeprefix("--adapter-"))
                     notify(
                         "debug_ready",
                         run_id=run_id,

@@ -43,9 +43,13 @@ function M._build_config(ready, name, extra)
   })
 end
 
+--- How long nvim-dap may take to attach. It only warns about an adapter that
+--- does not answer, so the limit is ours. Longer than its connection retries.
+M._attach_timeout_ms = 15000
+
 --- Attach nvim-dap to a worker that waits for a debugger. Must run on the main
---- loop. `on_failure` is called if the session ends before the debugger is
---- ready, since the worker would otherwise wait forever.
+--- loop. `on_failure` is called if the debugger does not get as far as letting
+--- the worker continue, since the worker would otherwise wait forever.
 ---
 --- Returns a function that ends the session if it is still open.
 ---@param ready neotest-tryke.DebugReady
@@ -53,40 +57,93 @@ end
 ---@return fun() close
 function M.attach(dap, ready, opts)
   local key = "neotest-tryke-" .. ready.run_id
-  local session = nil
-  local closed = false
-  local close_requested = false
+  local config = M._build_config(ready, opts.name, opts.extra)
+  local listeners = dap.listeners.after
+  local timer = assert(vim.uv.new_timer())
+  -- Whether the worker has been let go.
+  local attached = false
+  -- Whether attaching has succeeded, failed or been given up on.
+  local settled = false
 
-  local function close()
-    close_requested = true
-    if session and not closed then
-      -- The worker belongs to the server, which decides when it exits.
-      session:disconnect({ terminateDebuggee = false })
+  local function is_ours(session)
+    return vim.deep_equal(session.config.connect, config.connect)
+  end
+
+  local function open_session()
+    for _, session in pairs(dap.sessions()) do
+      if is_ours(session) then
+        return session
+      end
     end
   end
 
+  local function settle()
+    settled = true
+    listeners.initialize[key] = nil
+    listeners.configurationDone[key] = nil
+    if not timer:is_closing() then
+      timer:close()
+    end
+  end
+
+  local function close()
+    settle()
+    local session = open_session()
+    if not session then
+      return
+    end
+    if attached then
+      -- The worker belongs to the server, which decides when it exits.
+      session:disconnect({ terminateDebuggee = false })
+    else
+      session:close()
+    end
+  end
+
+  local function fail(reason)
+    if settled then
+      return
+    end
+    log.warn("debugger: could not attach:", reason)
+    close()
+    opts.on_failure()
+  end
+
   dap.adapters[ADAPTER_TYPE] = dap.adapters[ADAPTER_TYPE]
-    or function(callback, config)
+    or function(callback, adapter_config)
       callback({
         type = "server",
-        host = config.connect.host,
-        port = config.connect.port,
+        host = adapter_config.connect.host,
+        port = adapter_config.connect.port,
         options = { source_filetype = "python" },
       })
     end
 
-  local config = M._build_config(ready, opts.name, opts.extra)
-  dap.listeners.after.event_initialized[key] = function(initialized)
-    local connect = initialized.config.connect
-    if type(connect) ~= "table" or not vim.deep_equal(connect, config.connect) then
-      return
-    end
-    dap.listeners.after.event_initialized[key] = nil
-    session = initialized
-    if close_requested then
-      close()
+  -- nvim-dap reports this error but leaves the session open.
+  listeners.initialize[key] = function(session, err)
+    if err and is_ours(session) then
+      fail(tostring(err))
     end
   end
+  -- The last step of attaching: the worker waits until this request.
+  listeners.configurationDone[key] = function(session, err)
+    if not is_ours(session) then
+      return
+    end
+    if err then
+      fail(tostring(err))
+    else
+      attached = true
+      settle()
+    end
+  end
+  timer:start(
+    M._attach_timeout_ms,
+    0,
+    vim.schedule_wrap(function()
+      fail("timed out")
+    end)
+  )
 
   log.info("debugger: attaching to", ready.host, ready.port, "pid =", ready.pid)
   dap.run(config, {
@@ -94,13 +151,10 @@ function M.attach(dap, ready, opts)
     -- Without this, a session of the same name that is still open would be
     -- restarted against its old port.
     new = true,
-    after = function()
-      closed = true
-      dap.listeners.after.event_initialized[key] = nil
-      if not session and not close_requested then
-        opts.on_failure()
-      end
-    end,
+    -- nvim-dap can call this outside the main loop.
+    after = vim.schedule_wrap(function()
+      fail("the session ended")
+    end),
   })
   return close
 end

@@ -512,7 +512,7 @@ local function build_server_spec(args, debug)
                 name = position.name,
                 extra = require("neotest.config").strategies.dap,
                 on_failure = function()
-                  if finished then
+                  if stopped or finished then
                     return
                   end
                   nio.run(function()
