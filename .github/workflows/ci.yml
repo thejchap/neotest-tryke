@@ -63,6 +63,8 @@ jobs:
           # neotest.lib.files requires plenary.path; specs that drive
           # adapter.results load it, so plenary has to be on the runtimepath.
           PLENARY_SHA: 74b06c6c75e4eeb3108ec01852001636d85a932b
+          # Only the e2e specs need it.
+          DAP_SHA: 844fb68fb8716fb85e68e133668f4f195ac7aa5f
         run: |
           set -euo pipefail
           mkdir -p "$HOME/.local/share/nvim/lazy"
@@ -72,6 +74,8 @@ jobs:
           git -C "$HOME/.local/share/nvim/lazy/plenary.nvim" checkout "$PLENARY_SHA"
           git clone https://github.com/nvim-neotest/neotest "$HOME/.local/share/nvim/lazy/neotest"
           git -C "$HOME/.local/share/nvim/lazy/neotest" checkout "$NEOTEST_SHA"
+          git clone https://github.com/mfussenegger/nvim-dap "$HOME/.local/share/nvim/lazy/nvim-dap"
+          git -C "$HOME/.local/share/nvim/lazy/nvim-dap" checkout "$DAP_SHA"
       # Install nvim-treesitter into nvim's default packpath so its python
       # parser is on `runtimepath` for the headless test runs without the
       # shim having to opt in. `pack/*/start/*` is auto-loaded even with
@@ -93,7 +97,8 @@ jobs:
       - uses: astral-sh/setup-uv@v7
       # The runner's main branch, so a change there that breaks this plugin
       # shows up here before it is released.
-      - run: uv tool install git+https://github.com/thejchap/tryke
+      # The debugger specs use debugpy, which tryke does not depend on yet.
+      - run: uv tool install --with debugpy git+https://github.com/thejchap/tryke
       - run: TRYKE_PYTHON="$(uv tool dir)/tryke/bin/python" make e2e
 
   ci:

@@ -6,6 +6,7 @@ local results_mod = require("neotest-tryke.results")
 local assertion_signs = require("neotest-tryke.assertion_signs")
 local server = require("neotest-tryke.server")
 local json = require("neotest-tryke.json")
+local debugger = require("neotest-tryke.debugger")
 local log = require("neotest-tryke.logger")
 
 local cfg = config.get()
@@ -388,8 +389,19 @@ end
 --- There is one server, so a run in another project waits for these.
 local active_root = nil
 local active_runs = 0
+--- Whether the unfinished run is a debug run. The server runs one thing at a
+--- time and a debug run can stay paused for minutes, so it never overlaps with
+--- another run here: a second run would take over the notification handlers
+--- and the first one would lose its results.
+local debug_active = false
 
-local function build_server_spec(args)
+local function must_wait(root, debug)
+  return active_runs > 0 and (debug or debug_active or active_root ~= root)
+end
+
+---@param args table  neotest.RunArgs
+---@param debug boolean  attach nvim-dap to the worker that runs the tests
+local function build_server_spec(args, debug)
   local tree = args.tree
   local position = tree:data()
   local root = adapter.root(position.path)
@@ -418,9 +430,11 @@ local function build_server_spec(args)
       local stopped = false
       local finished = false
       local active = false
+      local close_debugger = nil
       local output_lines = {}
       local task = nio.run(function()
-        while active_runs > 0 and active_root ~= root and not stopped do
+        local dap = debug and debugger.load() or nil
+        while must_wait(root, debug) and not stopped do
           nio.sleep(50)
         end
         if stopped then
@@ -430,11 +444,16 @@ local function build_server_spec(args)
         active = true
         active_root = root
         active_runs = active_runs + 1
+        debug_active = debug
 
         -- Spawning (or reusing) the stdio server IS the connection: the
         -- transport is the child process's stdin/stdout, so there is no
         -- separate connect step (tryke PR #148 removed the TCP listener).
         server.ensure_server(cfg, root)
+        if debug and not server.supports_debug() then
+          -- Such a server ignores `debug` and would run the tests normally.
+          error("this version of tryke cannot debug tests, please update it", 0)
+        end
 
         local streamed_results = {}
 
@@ -479,6 +498,35 @@ local function build_server_spec(args)
           local tests = msg.params.tests or {}
           log.debug("server: run_start — server picked up", #tests, "test(s)")
         end)
+
+        if dap then
+          server.on_notification("debug_ready", function(msg)
+            if not for_this_run(msg) then
+              return
+            end
+            vim.schedule(function()
+              if stopped or finished then
+                return
+              end
+              close_debugger = debugger.attach(dap, msg.params, {
+                name = position.name,
+                extra = require("neotest.config").strategies.dap,
+                on_failure = function()
+                  if finished then
+                    return
+                  end
+                  nio.run(function()
+                    lib.notify(
+                      "neotest-tryke: could not attach the debugger, stopping the run",
+                      vim.log.levels.ERROR
+                    )
+                    server.cancel_run(run_id)
+                  end)
+                end,
+              })
+            end)
+          end)
+        end
 
         -- The server flushes the RPC response BEFORE its `test_complete`
         -- and `run_complete` notifications, so `response_future.wait()` is
@@ -546,6 +594,9 @@ local function build_server_spec(args)
         if #test_ids > 0 then
           params.tests = test_ids
         end
+        if debug then
+          params.debug = true
+        end
         log.debug("server: sending run", run_id, "with", #test_ids, "test id(s)")
 
         -- pcall both the send and the wait: `send_request` errors
@@ -599,6 +650,9 @@ local function build_server_spec(args)
           end
         elseif response and response.error then
           log.error("server: run rpc error:", response.error.message)
+          if debug then
+            lib.notify("neotest-tryke: " .. response.error.message, vim.log.levels.ERROR)
+          end
           exit_code = 1
         elseif not run_ok then
           exit_code = 1
@@ -609,6 +663,10 @@ local function build_server_spec(args)
         finished = true
         if active then
           active_runs = active_runs - 1
+          debug_active = false
+        end
+        if close_debugger then
+          vim.schedule(close_debugger)
         end
       end)
 
@@ -636,7 +694,11 @@ local function build_server_spec(args)
           assert(io.open(output_file, "w")):close()
           return 1
         end,
-        attach = function() end,
+        attach = function()
+          if debug then
+            debugger.load().repl.open()
+          end
+        end,
         stop = function()
           stopped = true
           if sent then
@@ -670,8 +732,11 @@ function adapter.build_spec(args)
     "position =",
     position and (position.type .. " " .. position.id) or "<unknown>"
   )
-  if cfg.mode == "server" then
-    return build_server_spec(args)
+  -- Only the server can hand a worker to a debugger, so a debug run uses it in
+  -- direct mode too.
+  local debug = args.strategy == "dap"
+  if debug or cfg.mode == "server" then
+    return build_server_spec(args, debug)
   end
 
   return build_direct_spec(args)

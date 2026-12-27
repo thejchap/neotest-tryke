@@ -96,13 +96,20 @@ local function open_project(mode, opts)
     },
   })
 
+  --- Set a breakpoint on `line` of `file`, in a window like a user would.
+  function project.set_breakpoint(file, line)
+    vim.cmd.edit(root .. "/" .. file)
+    vim.api.nvim_win_set_cursor(0, { line, 0 })
+    require("dap").set_breakpoint()
+  end
+
   --- Start a run and return a function that waits for its final results,
   --- which neotest delivers to consumers after the run itself has returned.
-  function project.start(file)
+  function project.start(file, strategy)
     project.results = nil
     local err
     nio.run(function()
-      require("neotest").run.run(root .. "/" .. file)
+      require("neotest").run.run({ root .. "/" .. file, strategy = strategy })
     end, function(ok, e)
       err = not ok and e or nil
     end)
@@ -251,5 +258,145 @@ describe("a tryke.toml-only project", function()
     local _, next_server = project.pids()
     assert.equal(server, next_server, "the server was restarted")
     assert.equal("passed", project.status("test_slow.py::slow"))
+  end)
+end)
+
+describe("the dap strategy", function()
+  local dap = require("dap")
+
+  local function debug_server(flag)
+    local command = vim.fn.tempname()
+    write(
+      command,
+      ('#!/bin/sh\nexec "%s" "%s/e2e/debug_server.py" %s "$@"\n'):format(PYTHON, plugin, flag or "")
+    )
+    vim.uv.fs_chmod(command, tonumber("755", 8))
+    return command
+  end
+
+  local function wait_for_stop()
+    wait_for("the breakpoint", function()
+      return dap.session() ~= nil and dap.session().current_frame ~= nil
+    end)
+    return dap.session().current_frame
+  end
+
+  local function wait_for_no_session()
+    wait_for("the debug session to end", function()
+      return dap.session() == nil
+    end)
+  end
+
+  local notifications, original_notify
+  before_each(function()
+    notifications = {}
+    original_notify = vim.notify
+    vim.notify = function(message)
+      table.insert(notifications, message)
+    end
+  end)
+
+  local function notified(text)
+    return table.concat(notifications, "\n"):find(text, 1, true) ~= nil
+  end
+
+  after_each(function()
+    vim.notify = original_notify
+    dap.clear_breakpoints()
+    require("neotest-tryke.server").stop_server()
+  end)
+
+  for _, mode in ipairs({ "direct", "server" }) do
+    it("stops at a breakpoint and reports the results in " .. mode .. " mode", function()
+      local project = open_project(mode, { command = debug_server() })
+      project.set_breakpoint("test_sample.py", 6)
+      local wait = project.start("test_sample.py", "dap")
+
+      local frame = wait_for_stop()
+      assert.equal("passes", frame.name)
+      assert.equal(6, frame.line)
+      assert.is_nil(project.results)
+
+      dap.continue()
+      wait()
+      assert.equal("passed", project.status("test_sample.py::passes"))
+      assert.equal("failed", project.status("test_sample.py::fails"))
+      wait_for_no_session()
+    end)
+  end
+
+  it("stops the run while it is paused", function()
+    local project = open_project("server", { command = debug_server() })
+    project.set_breakpoint("test_sample.py", 6)
+    local wait = project.start("test_sample.py", "dap")
+    wait_for_stop()
+
+    nio.run(function()
+      require("neotest").run.stop(project.root .. "/test_sample.py")
+    end)
+    wait()
+    assert.equal("skipped", project.status("test_sample.py::passes"))
+    wait_for_no_session()
+  end)
+
+  it("finishes the tests when the user disconnects", function()
+    local project = open_project("server", { command = debug_server() })
+    project.set_breakpoint("test_sample.py", 6)
+    local wait = project.start("test_sample.py", "dap")
+    wait_for_stop()
+
+    dap.disconnect({ terminateDebuggee = false })
+    wait()
+    assert.equal("passed", project.status("test_sample.py::passes"))
+  end)
+
+  it("keeps the results of both runs when one starts while the other is paused", function()
+    local project = open_project("server", { command = debug_server() })
+    project.set_breakpoint("test_sample.py", 6)
+    project.start("test_sample.py", "dap")
+    wait_for_stop()
+
+    local all = {}
+    project.client.listeners.results = function(_, results, partial)
+      if not partial then
+        all = vim.tbl_extend("force", all, results)
+      end
+    end
+    project.start("test_slow.py")
+    vim.wait(1000)
+    dap.continue()
+    local passes, slow = project.root .. "/test_sample.py::passes", project.root .. "/test_slow.py::slow"
+    wait_for("both runs", function()
+      return all[passes] ~= nil and all[slow] ~= nil
+    end)
+    assert.equal("passed", all[passes].status)
+    assert.equal("passed", all[slow].status)
+  end)
+
+  it("stops the run when the debugger cannot attach", function()
+    local project = open_project("server", { command = debug_server("--dead-port") })
+    project.start("test_sample.py", "dap")()
+    assert.equal("skipped", project.status("test_sample.py::passes"))
+    assert.is_true(notified("could not attach the debugger"))
+    assert.same({}, project.client:running_positions())
+  end)
+
+  it("says so when tryke cannot debug, and runs nothing", function()
+    local project = open_project("server", { command = debug_server("--no-debug") })
+    project.start("test_sample.py", "dap")()
+    assert.equal("skipped", project.status("test_sample.py::passes"))
+    assert.is_true(notified("this version of tryke cannot debug tests"))
+  end)
+
+  it("says so when nvim-dap is not installed", function()
+    local project = open_project("server", { command = debug_server() })
+    package.loaded.dap = nil
+    package.preload.dap = function()
+      error("module 'dap' not found")
+    end
+    project.start("test_sample.py", "dap")()
+    package.preload.dap = nil
+    package.loaded.dap = dap
+    assert.is_true(notified("needs nvim-dap"))
   end)
 end)

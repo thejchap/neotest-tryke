@@ -61,11 +61,13 @@ echo "==> neovim plugins"
 neotest_sha="$(ci_pin "NEOTEST_SHA: ")"
 nio_sha="$(ci_pin "NIO_SHA: ")"
 plenary_sha="$(ci_pin "PLENARY_SHA: ")"
+dap_sha="$(ci_pin "DAP_SHA: ")"
 treesitter_sha="$(ci_pin "TS_SHA: ")"
 treesitter_dir="$data/site/pack/test/start/nvim-treesitter"
 checkout https://github.com/nvim-neotest/neotest "$data/lazy/neotest" "$neotest_sha"
 checkout https://github.com/nvim-neotest/nvim-nio "$data/lazy/nvim-nio" "$nio_sha"
 checkout https://github.com/nvim-lua/plenary.nvim "$data/lazy/plenary.nvim" "$plenary_sha"
+checkout https://github.com/mfussenegger/nvim-dap "$data/lazy/nvim-dap" "$dap_sha"
 if [[ -d "$treesitter_dir" && "$(git -C "$treesitter_dir" rev-parse HEAD)" != "$treesitter_sha" ]]; then
   # The parser must match the queries in the new checkout, so rebuild it below.
   rm -f "$treesitter_dir/parser/python.so"

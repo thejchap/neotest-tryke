@@ -12,6 +12,7 @@ A [neotest](https://github.com/nvim-neotest/neotest) adapter for the [tryke](htt
 - [neotest](https://github.com/nvim-neotest/neotest)
 - [nvim-treesitter](https://github.com/nvim-treesitter/nvim-treesitter) with the python parser installed
 - [tryke](https://github.com/thejchap/tryke)
+- [nvim-dap](https://github.com/mfussenegger/nvim-dap) (optional, for [debugging tests](#debugging))
 
 ## installation
 
@@ -123,6 +124,29 @@ Run tests using neotest commands:
 - `:Neotest summary` — toggle the test summary panel
 - `:Neotest output` — show test output
 
+### debugging
+
+With [nvim-dap](https://github.com/mfussenegger/nvim-dap) installed, set a breakpoint with `:DapToggleBreakpoint` and debug the nearest test with neotest's `dap` strategy:
+
+```lua
+vim.keymap.set("n", "<leader>td", function()
+  require("neotest").run.run({ strategy = "dap" })
+end)
+```
+
+This needs a tryke version whose server supports debugging. nvim-dap-python is not needed: tryke starts debugpy itself, and the plugin attaches to it.
+
+Debug runs always go through the tryke server (see [server mode](#server-mode)), even with `mode = "direct"`, so the `args` and `fail_fast` options do not apply to them. Other server-mode runs wait until the debug run ends.
+
+To pass more [debugpy settings](https://github.com/microsoft/debugpy/wiki/Debug-configuration-settings), use neotest's `strategies` option:
+
+```lua
+require("neotest").setup({
+  strategies = { dap = { justMyCode = false } },
+  -- ...
+})
+```
+
 ## development
 
 ### prerequisites
@@ -138,7 +162,7 @@ make test
 
 ### end-to-end tests
 
-Runs real neotest against a real tryke. Set `TRYKE_COMMAND` and `TRYKE_PYTHON` if they are not `tryke` and `python3` on `PATH`.
+Runs real neotest against a real tryke. Set `TRYKE_COMMAND` and `TRYKE_PYTHON` if they are not `tryke` and `python3` on `PATH`. The debugger specs also need nvim-dap, and debugpy installed for `TRYKE_PYTHON`.
 
 ```sh
 make e2e

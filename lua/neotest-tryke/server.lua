@@ -17,6 +17,8 @@ local stdin_pipe = nil
 local read_buffer = ""
 --- Whether the running server can cancel one run. Set on each spawn.
 local supports_cancel = false
+--- Whether the running server can debug a run. Set on each spawn.
+local supports_debug = false
 --- Project root the running server was started for. Set on each spawn.
 local server_root = nil
 
@@ -30,6 +32,11 @@ function M.is_running(root)
     and not server_process:is_closing()
     and stdin_pipe ~= nil
     and not stdin_pipe:is_closing()
+end
+
+--- Whether the running server accepts `debug` in a `run` request.
+function M.supports_debug()
+  return supports_debug
 end
 
 --- Resolve every in-flight request future with an error. Called when the
@@ -636,7 +643,9 @@ local function ensure_server(config, root)
       if ok then
         log.info("server: ready after", elapsed, "ms")
         local init = M.request_with_timeout("initialize", nil, INITIALIZE_TIMEOUT_MS)
-        supports_cancel = vim.tbl_get(init or {}, "result", "capabilities", "cancel") == true
+        local capabilities = vim.tbl_get(init or {}, "result", "capabilities") or {}
+        supports_cancel = capabilities.cancel == true
+        supports_debug = capabilities.debug == true
         return true
       end
       log.error("server: transport failed during startup —", tostring(err))
