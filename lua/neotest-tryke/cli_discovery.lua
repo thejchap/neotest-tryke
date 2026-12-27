@@ -110,7 +110,7 @@ local function parse_collect_output(stdout)
   local tests = {}
   for line in (stdout or ""):gmatch("[^\n]+") do
     local decoded = json.decode_object(line)
-    if decoded and decoded.event == "collect_complete" and decoded.tests then
+    if decoded and decoded.event == "collect_complete" and type(decoded.tests) == "table" then
       for _, t in ipairs(decoded.tests) do
         table.insert(tests, t)
       end

@@ -609,6 +609,22 @@ describe("parse_output", function()
 		end
 	end)
 
+	it("shows a failure whose assertion lacks fields", function()
+		local lines = {}
+		for i, assertion in ipairs({ "{}", '{"expression":null,"line":null,"expected":null,"received":null}' }) do
+			table.insert(
+				lines,
+				('{"event":"test_complete","result":{"test":{"name":"t%d","file_path":"x.py"},"outcome":{"status":"failed","detail":{"assertions":[%s]}}}}'):format(
+					i,
+					assertion
+				)
+			)
+		end
+		local r = results.parse_output(table.concat(lines, "\n"), "/project")
+		assert.equal("failed", r["/project/x.py::t1"].status)
+		assert.equal("failed", r["/project/x.py::t2"].status)
+	end)
+
 	it("skips results with nil file_path", function()
 		local line = vim.json.encode({
 			event = "test_complete",

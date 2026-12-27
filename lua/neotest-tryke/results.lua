@@ -251,9 +251,12 @@ function M.convert_result(tryke_result)
       -- the annotated source line the diagnostic sits against — repeating
       -- either just crowds the gutter and gets truncated on narrow screens.
       for _, assertion in ipairs(detail.assertions) do
+        -- A damaged assertion may lack fields; the test still failed.
         table.insert(errors, {
-          message = "expected " .. assertion.expected .. ", received " .. assertion.received,
-          line = assertion.line - 1,
+          message = "expected " .. tostring(assertion.expected) .. ", received " .. tostring(
+            assertion.received
+          ),
+          line = assertion.line and assertion.line - 1,
         })
       end
     elseif detail then
