@@ -2,6 +2,7 @@ local M = {}
 
 local nio = require("nio")
 local Tree = require("neotest.types").Tree
+local json = require("neotest-tryke.json")
 local log = require("neotest-tryke.logger")
 
 local function relpath(abs, root)
@@ -108,8 +109,8 @@ end
 local function parse_collect_output(stdout)
   local tests = {}
   for line in (stdout or ""):gmatch("[^\n]+") do
-    local ok, decoded = pcall(vim.json.decode, line)
-    if ok and decoded and decoded.event == "collect_complete" and decoded.tests then
+    local decoded = json.decode_object(line)
+    if decoded and decoded.event == "collect_complete" and decoded.tests then
       for _, t in ipairs(decoded.tests) do
         table.insert(tests, t)
       end

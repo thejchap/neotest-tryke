@@ -1,3 +1,5 @@
+local json = require("neotest-tryke.json")
+
 local M = {}
 
 local status_map = {
@@ -303,18 +305,40 @@ function M.convert_result(tryke_result)
   return result
 end
 
+--- Return the position id and neotest result for the `result` of a
+--- `test_complete` event, or nil when it lacks what both need. One damaged
+--- result must not cost the user the others.
+---@param tryke_result table|nil
+---@param root string|nil
+---@return string|nil id
+---@return table|nil result
+function M.read_result(tryke_result, root)
+  if type(tryke_result) ~= "table" then
+    return nil
+  end
+  local test, outcome = tryke_result.test, tryke_result.outcome
+  if
+    type(test) ~= "table"
+    or type(test.file_path) ~= "string"
+    or type(test.name) ~= "string"
+    or type(outcome) ~= "table"
+    or type(outcome.status) ~= "string"
+  then
+    return nil
+  end
+  return M.build_id(root, test), M.convert_result(tryke_result)
+end
+
 function M.parse_output(output_content, root_path)
   local results = {}
   local stripped_root = root_path:gsub("/+$", "")
 
   for line in output_content:gmatch("[^\n]+") do
-    local ok, decoded = pcall(vim.json.decode, line)
-    if ok and decoded and decoded.event == "test_complete" and decoded.result then
-      local tryke_result = decoded.result
-      local test = tryke_result.test
-      if test.file_path then
-        local id = M.build_id(stripped_root, test)
-        results[id] = M.convert_result(tryke_result)
+    local decoded = json.decode_object(line)
+    if decoded and decoded.event == "test_complete" then
+      local id, result = M.read_result(decoded.result, stripped_root)
+      if id then
+        results[id] = result
       end
     end
   end

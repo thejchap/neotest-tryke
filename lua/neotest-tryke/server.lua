@@ -1,4 +1,5 @@
 local nio = require("nio")
+local json = require("neotest-tryke.json")
 local log = require("neotest-tryke.logger")
 
 local M = {}
@@ -209,8 +210,8 @@ function M._on_data(data)
     read_buffer = read_buffer:sub(newline_pos + 1)
 
     if line ~= "" then
-      local ok, decoded = pcall(vim.json.decode, line)
-      if ok and decoded then
+      local decoded = json.decode_object(line)
+      if decoded then
         if decoded.id and pending_requests[decoded.id] then
           local future = pending_requests[decoded.id]
           pending_requests[decoded.id] = nil
