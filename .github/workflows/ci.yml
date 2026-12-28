@@ -97,8 +97,7 @@ jobs:
       - uses: astral-sh/setup-uv@v7
       # The runner's main branch, so a change there that breaks this plugin
       # shows up here before it is released.
-      # The debugger specs use debugpy, which tryke does not depend on yet.
-      - run: uv tool install --with debugpy git+https://github.com/thejchap/tryke
+      - run: uv tool install git+https://github.com/thejchap/tryke
       - run: TRYKE_PYTHON="$(uv tool dir)/tryke/bin/python" make e2e
 
   ci:

@@ -162,7 +162,7 @@ make test
 
 ### end-to-end tests
 
-Runs real neotest against a real tryke. Set `TRYKE_COMMAND` and `TRYKE_PYTHON` if they are not `tryke` and `python3` on `PATH`. The debugger specs also need nvim-dap, and debugpy installed for `TRYKE_PYTHON`.
+Runs real neotest against a real tryke. Set `TRYKE_COMMAND` and `TRYKE_PYTHON` if they are not `tryke` and `python3` on `PATH`. The debugger specs also need nvim-dap and a tryke that supports debugging.
 
 ```sh
 make e2e

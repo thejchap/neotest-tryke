@@ -264,14 +264,65 @@ end)
 describe("the dap strategy", function()
   local dap = require("dap")
 
-  local function debug_server(flag)
-    local command = vim.fn.tempname()
-    write(
-      command,
-      ('#!/bin/sh\nexec "%s" "%s/e2e/debug_server.py" %s "$@"\n'):format(PYTHON, plugin, flag or "")
-    )
-    vim.uv.fs_chmod(command, tonumber("755", 8))
-    return command
+  --- Listen as a debug adapter that never lets the debugger attach, and return
+  --- its port. It stays silent, rejects `initialize`, or drops the connection
+  --- while the client sets its breakpoints.
+  local function faulty_adapter(fault)
+    local listener = assert(vim.uv.new_tcp())
+    assert(listener:bind("127.0.0.1", 0))
+    listener:listen(1, function()
+      local client = assert(vim.uv.new_tcp())
+      listener:accept(client)
+      listener:close()
+
+      local function send(message)
+        local body = vim.json.encode(message)
+        client:write(("Content-Length: %d\r\n\r\n%s"):format(#body, body))
+      end
+
+      local handlers = {
+        initialize = function(request)
+          send({
+            type = "response",
+            request_seq = request.seq,
+            command = "initialize",
+            success = fault == "drops",
+            message = "rejected",
+            body = { supportsConfigurationDoneRequest = true },
+          })
+        end,
+        attach = function()
+          send({ type = "event", event = "initialized" })
+        end,
+        setBreakpoints = function()
+          client:close()
+        end,
+      }
+
+      local buffer = ""
+      client:read_start(function(err, data)
+        if err or not data then
+          if not client:is_closing() then
+            client:close()
+          end
+          return
+        end
+        buffer = buffer .. data
+        while fault ~= "silent" and not client:is_closing() do
+          local length, start = buffer:match("^Content%-Length: (%d+)\r\n\r\n()")
+          if not length or #buffer < start + length - 1 then
+            return
+          end
+          local request = vim.json.decode(buffer:sub(start, start + length - 1))
+          buffer = buffer:sub(start + length)
+          local handle = handlers[request.command]
+          if handle then
+            handle(request)
+          end
+        end
+      end)
+    end)
+    return listener:getsockname().port
   end
 
   local function wait_for_stop()
@@ -308,7 +359,7 @@ describe("the dap strategy", function()
 
   for _, mode in ipairs({ "direct", "server" }) do
     it("stops at a breakpoint and reports the results in " .. mode .. " mode", function()
-      local project = open_project(mode, { command = debug_server() })
+      local project = open_project(mode)
       project.set_breakpoint("test_sample.py", 6)
       local wait = project.start("test_sample.py", "dap")
 
@@ -326,7 +377,7 @@ describe("the dap strategy", function()
   end
 
   it("stops the run while it is paused", function()
-    local project = open_project("server", { command = debug_server() })
+    local project = open_project("server")
     project.set_breakpoint("test_sample.py", 6)
     local wait = project.start("test_sample.py", "dap")
     wait_for_stop()
@@ -340,7 +391,7 @@ describe("the dap strategy", function()
   end)
 
   it("finishes the tests when the user disconnects", function()
-    local project = open_project("server", { command = debug_server() })
+    local project = open_project("server")
     project.set_breakpoint("test_sample.py", 6)
     local wait = project.start("test_sample.py", "dap")
     wait_for_stop()
@@ -351,7 +402,7 @@ describe("the dap strategy", function()
   end)
 
   it("keeps the results of both runs when one starts while the other is paused", function()
-    local project = open_project("server", { command = debug_server() })
+    local project = open_project("server")
     project.set_breakpoint("test_sample.py", 6)
     project.start("test_sample.py", "dap")
     wait_for_stop()
@@ -373,38 +424,59 @@ describe("the dap strategy", function()
     assert.equal("passed", all[slow].status)
   end)
 
-  for flag, fault in pairs({
-    ["--dead-port"] = "nothing listens",
-    ["--adapter-silent"] = "the adapter never answers",
-    ["--adapter-rejects"] = "the adapter rejects the client",
-    ["--adapter-drops"] = "the connection drops while setting breakpoints",
+  for _, case in ipairs({
+    { "nothing listens", "dead port" },
+    { "the adapter never answers", "silent" },
+    { "the adapter rejects the client", "rejects" },
+    { "the connection drops while setting breakpoints", "drops" },
   }) do
-    it("stops the run when " .. fault, function()
+    local description, fault = case[1], case[2]
+    it("stops the run when " .. description, function()
       local debugger = require("neotest-tryke.debugger")
-      local timeout = debugger._attach_timeout_ms
-      if flag == "--adapter-silent" then
+      local timeout, attach = debugger._attach_timeout_ms, debugger.attach
+      finally(function()
+        debugger._attach_timeout_ms, debugger.attach = timeout, attach
+      end)
+      if fault == "silent" then
         debugger._attach_timeout_ms = 1000
       end
-      local project = open_project("server", { command = debug_server(flag) })
+      -- Only the connection is faulty: a real worker waits for the debugger.
+      local worker
+      debugger.attach = function(dap_module, ready, opts)
+        worker = ready.pid
+        local port = fault == "dead port" and 1 or faulty_adapter(fault)
+        return attach(dap_module, vim.tbl_extend("force", ready, { port = port }), opts)
+      end
+      local project = open_project("server")
       project.set_breakpoint("test_sample.py", 6)
       project.start("test_sample.py", "dap")()
-      debugger._attach_timeout_ms = timeout
       assert.equal("skipped", project.status("test_sample.py::passes"))
       assert.is_true(notified("could not attach the debugger"))
       assert.same({}, project.client:running_positions())
       wait_for_no_session()
+      wait_for("the worker to exit", function()
+        return not alive(worker)
+      end)
     end)
   end
 
   it("says so when tryke cannot debug, and runs nothing", function()
-    local project = open_project("server", { command = debug_server("--no-debug") })
+    local server = require("neotest-tryke.server")
+    local supports_debug = server.supports_debug
+    finally(function()
+      server.supports_debug = supports_debug
+    end)
+    server.supports_debug = function()
+      return false
+    end
+    local project = open_project("server")
     project.start("test_sample.py", "dap")()
     assert.equal("skipped", project.status("test_sample.py::passes"))
     assert.is_true(notified("this version of tryke cannot debug tests"))
   end)
 
   it("says so when nvim-dap is not installed", function()
-    local project = open_project("server", { command = debug_server() })
+    local project = open_project("server")
     package.loaded.dap = nil
     package.preload.dap = function()
       error("module 'dap' not found")
