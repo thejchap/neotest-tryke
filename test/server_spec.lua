@@ -59,6 +59,16 @@ describe("server._build_spawn_options", function()
     end)
   end)
 
+  it("lets the extra env win over the parent env and the log level", function()
+    with_os_environ({ PATH = "/usr/bin", MODE = "parent" }, function()
+      local cfg = { tryke_command = "tryke", tryke_log_level = "info" }
+      local _, env = server._build_spawn_options(cfg, nil, { MODE = "run", TRYKE_LOG = "debug" })
+      assert.is_table(env)
+      table.sort(env)
+      assert.same({ "MODE=run", "PATH=/usr/bin", "TRYKE_LOG=debug" }, env)
+    end)
+  end)
+
   it("combines python and tryke_log_level", function()
     with_os_environ({ PATH = "/usr/bin" }, function()
       local cfg = {
