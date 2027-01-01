@@ -388,7 +388,16 @@ def has_mode():
     expect(os.environ.get("TRYKE_E2E_MODE")).to_equal("debug")
 ]]
     local project = open_project("direct", { sample = sample })
-    project.start("test_sample.py", "dap", { TRYKE_E2E_MODE = "debug" })()
+    local env = { TRYKE_E2E_MODE = "debug" }
+    project.start("test_sample.py", "dap", env)()
+    assert.equal("passed", project.status("test_sample.py::has_mode"))
+
+    env.TRYKE_E2E_MODE = "other"
+    project.start("test_sample.py", "dap", env)()
+    assert.equal("failed", project.status("test_sample.py::has_mode"))
+
+    env.TRYKE_E2E_MODE = "debug"
+    project.start("test_sample.py", "dap", env)()
     assert.equal("passed", project.status("test_sample.py::has_mode"))
 
     project.start("test_sample.py", "dap")()

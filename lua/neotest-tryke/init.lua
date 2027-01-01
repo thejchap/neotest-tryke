@@ -415,8 +415,9 @@ local function build_server_spec(args, debug)
 
   local output_file = nio.fn.tempname()
   local run_id = generate_run_id()
-  -- Debug runs replace direct runs, which honor neotest's `env` argument.
-  local env = debug and args.env and next(args.env) and args.env or nil
+  -- Debug runs replace direct runs, which honor neotest's `env` argument. It is
+  -- a copy, since the caller may change and reuse the table for the next run.
+  local env = debug and args.env and next(args.env) and vim.deepcopy(args.env) or nil
 
   return {
     command = { "true" },
