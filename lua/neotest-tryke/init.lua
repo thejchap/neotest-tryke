@@ -415,6 +415,8 @@ local function build_server_spec(args, debug)
 
   local output_file = nio.fn.tempname()
   local run_id = generate_run_id()
+  -- Debug runs replace direct runs, which honor neotest's `env` argument.
+  local env = debug and args.env and next(args.env) and args.env or nil
 
   return {
     command = { "true" },
@@ -449,7 +451,7 @@ local function build_server_spec(args, debug)
         -- Spawning (or reusing) the stdio server IS the connection: the
         -- transport is the child process's stdin/stdout, so there is no
         -- separate connect step (tryke PR #148 removed the TCP listener).
-        server.ensure_server(cfg, root)
+        server.ensure_server(cfg, root, env)
         if debug and not server.supports_debug() then
           -- Such a server ignores `debug` and would run the tests normally.
           error("this version of tryke cannot debug tests, please update it", 0)
@@ -571,7 +573,7 @@ local function build_server_spec(args, debug)
           -- Restart first and let the run land on a fresh transport.
           if should_restart_after_did_change(outcome) then
             server.stop_server()
-            server.ensure_server(cfg, root)
+            server.ensure_server(cfg, root, env)
           end
           -- Older server doesn't know `did_change`. Without it, the
           -- server's `disc.tests()` cache is whatever its FS watcher last

@@ -21,6 +21,8 @@ local supports_cancel = false
 local supports_debug = false
 --- Project root the running server was started for. Set on each spawn.
 local server_root = nil
+--- Extra environment the running server was started with. Set on each spawn.
+local server_env = nil
 
 --- True when the session's server process is alive AND its stdin is
 --- still writable — i.e. we can send requests right now. With `root`, the
@@ -130,9 +132,11 @@ end
 ---    the parent env ourselves before adding `TRYKE_LOG`.
 ---
 ---@param config table  the resolved adapter config table
+---@param root string|nil
+---@param extra_env table<string, string>|nil  variables for the server and its workers
 ---@return string[] args
 ---@return string[]|nil env
-function M._build_spawn_options(config, root)
+function M._build_spawn_options(config, root, extra_env)
   local args = { "server" }
   if root then
     table.insert(args, "--root")
@@ -148,12 +152,17 @@ function M._build_spawn_options(config, root)
   end
 
   local env = nil
-  if config.tryke_log_level then
+  if config.tryke_log_level or extra_env then
+    local vars = vim.tbl_extend(
+      "force",
+      vim.uv.os_environ() or {},
+      { TRYKE_LOG = config.tryke_log_level },
+      extra_env or {}
+    )
     env = {}
-    for k, v in pairs(vim.uv.os_environ() or {}) do
+    for k, v in pairs(vars) do
       table.insert(env, k .. "=" .. v)
     end
-    table.insert(env, "TRYKE_LOG=" .. config.tryke_log_level)
   end
 
   return args, env
@@ -455,7 +464,7 @@ local function probe_alive(timeout_ms)
   return alive
 end
 
-local function ensure_server(config, root)
+local function ensure_server(config, root, extra_env)
   log.info("server: ensure_server (stdio)")
 
   -- If a server from earlier this session is still up, reuse it after a
@@ -466,6 +475,8 @@ local function ensure_server(config, root)
     if server_root ~= root then
       -- A tryke server only knows the project it was started in.
       log.info("server: project changed from", server_root, "to", root, "— restarting")
+    elseif not vim.deep_equal(server_env, extra_env) then
+      log.info("server: environment changed — restarting")
     elseif probe_alive(1000) then
       log.debug("server: reusing server spawned earlier this session")
       return true
@@ -492,7 +503,7 @@ local function ensure_server(config, root)
   local stderr = vim.uv.new_pipe()
 
   local cmd = config.tryke_command or "tryke"
-  local server_args, server_env = M._build_spawn_options(config, root)
+  local server_args, spawn_env = M._build_spawn_options(config, root, extra_env)
 
   -- Per-spawn, captured only by this process's stderr callback and read
   -- only by this invocation's ready-poll. A module global would let a
@@ -518,7 +529,7 @@ local function ensure_server(config, root)
   local own_handle = nil
   own_handle = vim.uv.spawn(cmd, {
     args = server_args,
-    env = server_env,
+    env = spawn_env,
     stdio = { stdin, stdout, stderr },
   }, function(code, signal)
     log.info("server: process exited code =", code, "signal =", signal)
@@ -559,6 +570,7 @@ local function ensure_server(config, root)
 
   server_process = own_handle
   server_root = root
+  server_env = extra_env
   stdin_pipe = stdin
 
   log.debug("server: spawned pid", server_process:get_pid() or "<unknown>")
@@ -664,11 +676,13 @@ local ensure_lock = nio.control.semaphore(1)
 
 --- Make sure a responsive server for `root` is running. Runs that start
 --- together take turns, so they share one server instead of replacing
---- each other's.
-function M.ensure_server(config, root)
+--- each other's. A server started with another `extra_env` is replaced, since
+--- its workers inherit the environment it was started with.
+---@param extra_env table<string, string>|nil
+function M.ensure_server(config, root, extra_env)
   local ok, result
   ensure_lock.with(function()
-    ok, result = pcall(ensure_server, config, root)
+    ok, result = pcall(ensure_server, config, root, extra_env)
   end)
   if not ok then
     error(result, 0)

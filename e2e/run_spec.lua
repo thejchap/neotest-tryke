@@ -105,11 +105,11 @@ local function open_project(mode, opts)
 
   --- Start a run and return a function that waits for its final results,
   --- which neotest delivers to consumers after the run itself has returned.
-  function project.start(file, strategy)
+  function project.start(file, strategy, env)
     project.results = nil
     local err
     nio.run(function()
-      require("neotest").run.run({ root .. "/" .. file, strategy = strategy })
+      require("neotest").run.run({ root .. "/" .. file, strategy = strategy, env = env })
     end, function(ok, e)
       err = not ok and e or nil
     end)
@@ -375,6 +375,25 @@ describe("the dap strategy", function()
       wait_for_no_session()
     end)
   end
+
+  it("gives each run its own environment", function()
+    local sample = [[
+import os
+
+from tryke import expect, test
+
+
+@test
+def has_mode():
+    expect(os.environ.get("TRYKE_E2E_MODE")).to_equal("debug")
+]]
+    local project = open_project("direct", { sample = sample })
+    project.start("test_sample.py", "dap", { TRYKE_E2E_MODE = "debug" })()
+    assert.equal("passed", project.status("test_sample.py::has_mode"))
+
+    project.start("test_sample.py", "dap")()
+    assert.equal("failed", project.status("test_sample.py::has_mode"))
+  end)
 
   it("stops the run while it is paused", function()
     local project = open_project("server")
